@@ -2,6 +2,29 @@ use tauri::{AppHandle, Manager, WebviewWindow, WebviewWindowBuilder};
 #[cfg(not(target_os = "android"))]
 use tauri_plugin_window_state::{AppHandleExt, StateFlags, WindowExt};
 
+/// Tao 0.34 places a GtkEventBox above the Wayland header, intercepting the
+/// buttons' pointer events (#351, tauri-apps/tao#1218). Run on the UI thread
+/// for each new main window, before restoring its state or showing it.
+#[cfg(target_os = "linux")]
+pub(crate) fn fix_wayland_titlebar(window: &WebviewWindow) {
+    use gtk::prelude::*;
+
+    let Ok(native) = window.gtk_window() else {
+        return;
+    };
+    if !native.display().backend().is_wayland() {
+        return;
+    }
+    // Leave native GTK decorations and other titlebar layouts untouched.
+    let Some(wrapper) = native.titlebar().and_downcast::<gtk::EventBox>() else {
+        return;
+    };
+    if wrapper.is_above_child() && wrapper.child().is_some_and(|w| w.is::<gtk::HeaderBar>()) {
+        wrapper.set_above_child(false);
+        tracing::info!("Wayland titlebar buttons now receive pointer events");
+    }
+}
+
 /// Queue `f` onto the desktop UI event loop from a short-lived worker thread
 /// so `f` neither runs inline inside a main-thread callback nor executes
 /// synchronously on a non-main thread (such as Linux zbus or macOS single-instance).
@@ -61,6 +84,9 @@ pub fn ensure_main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
             .map_err(|e| format!("构建主窗口失败: {}", e))?
             .build()
             .map_err(|e| format!("启动主窗口失败: {}", e))?;
+
+        #[cfg(target_os = "linux")]
+        fix_wayland_titlebar(&window);
 
         // 3. 为非 macOS 系统显式设置应用图标（确保 Win32 任务栏图标恢复）
         #[cfg(not(target_os = "macos"))]
