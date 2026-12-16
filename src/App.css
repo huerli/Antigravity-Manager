@@ -267,3 +267,43 @@ dialog::backdrop {
     animation: none;
   }
 }
+
+/* Unified tool_box updater dialog theme tokens */
+dialog.tbu-dialog {
+  --tbu-bg: #ffffff;
+  --tbu-surface: #f8fafc;
+  --tbu-surface-alt: #f1f5f9;
+  --tbu-border: #e5e7eb;
+  --tbu-border-strong: #d1d5db;
+  --tbu-text: #111827;
+  --tbu-muted: #6b7280;
+  --tbu-accent: #2563eb;
+  --tbu-accent-hover: #1d4ed8;
+  --tbu-accent-fg: #ffffff;
+  --tbu-accent-soft: rgba(37, 99, 235, 0.1);
+}
+
+.dark dialog.tbu-dialog {
+  --tbu-bg: #0b0c0e;
+  --tbu-surface: #15161b;
+  --tbu-surface-alt: #1d1f26;
+  --tbu-border: #26272f;
+  --tbu-border-strong: #32343f;
+  --tbu-text: #f4f4f5;
+  --tbu-muted: #a1a1aa;
+  --tbu-accent: #3b82f6;
+  --tbu-accent-hover: #2563eb;
+  --tbu-accent-fg: #ffffff;
+  --tbu-accent-soft: rgba(59, 130, 246, 0.16);
+  --tbu-ok: #34d399;
+  --tbu-ok-bg: rgba(16, 185, 129, 0.14);
+  --tbu-ok-border: rgba(16, 185, 129, 0.32);
+  --tbu-warn: #fbbf24;
+  --tbu-warn-bg: rgba(245, 158, 11, 0.14);
+  --tbu-warn-border: rgba(245, 158, 11, 0.32);
+  --tbu-danger: #f87171;
+  --tbu-danger-hover: #ef4444;
+  --tbu-danger-bg: rgba(239, 68, 68, 0.14);
+  --tbu-danger-border: rgba(239, 68, 68, 0.32);
+  --tbu-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), 0 2px 10px rgba(0, 0, 0, 0.35);
+}

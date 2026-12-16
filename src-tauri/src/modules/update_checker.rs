@@ -197,43 +197,44 @@ pub async fn check_for_updates_with_channel(channel: UpdateChannel) -> Result<Up
     Ok(info)
 }
 
-async fn check_for_updates_internal(channel: UpdateChannel) -> Result<UpdateInfo, String> {
-    // 1. Try updater.json first (Critical for functional Auto-Update)
-    match check_updater_json_channel(channel).await {
-        Ok(info) => return Ok(info),
-        Err(e) => {
-            logger::log_warn(&format!(
-                "{:?} updater.json check failed: {}. Trying fallbacks...",
-                channel, e
-            ));
-        }
-    }
+async fn check_for_updates_internal(_channel: UpdateChannel) -> Result<UpdateInfo, String> {
+    let raw = crate::modules::toolbox_update::check_for_version(CURRENT_VERSION.to_string()).await?;
+    let status = raw.get("status").and_then(|v| v.as_str()).unwrap_or("up-to-date");
+    let latest_version = raw
+        .get("latest_version")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CURRENT_VERSION)
+        .to_string();
+    let download_url = raw
+        .get("release_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::modules::toolbox_update::CONFIG.repo_releases_url)
+        .to_string();
+    let release_notes = raw
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let published_at = raw
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
 
-    // 2. Try GitHub API
-    match check_github_api_channel(channel).await {
-        Ok(info) => return Ok(info),
-        Err(e) => {
-            logger::log_warn(&format!(
-                "GitHub API ({:?}) check failed: {}. Trying static fallbacks...",
-                channel, e
-            ));
-        }
-    }
-
-    // 3. Try GitHub Raw (only applies to stable/main)
-    if channel == UpdateChannel::Stable {
-        if let Ok(info) = check_static_url(GITHUB_RAW_URL, "GitHub Raw").await {
-            return Ok(info);
-        }
-        if let Ok(info) = check_static_url(JSDELIVR_URL, "jsDelivr").await {
-            return Ok(info);
-        }
-    }
-
-    Err(format!(
-        "Failed to fetch updates for {:?} channel. Please check network/proxy settings.",
-        channel
-    ))
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version,
+        has_update: status == "available",
+        download_url,
+        release_notes,
+        published_at,
+        source: Some("ToolBox Release Server".to_string()),
+        proxy_url: None,
+        channel: Some(UpdateChannel::Stable),
+        updater_json_url: Some(crate::modules::toolbox_update::CONFIG.release_api.to_string()),
+    })
 }
 
 #[derive(Debug, Deserialize)]

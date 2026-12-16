@@ -17,3 +17,4 @@
 - AGY 任务的实时回答和历史结果支持 Markdown 排版，可查看标题、列表、引用、代码块和表格。代码块可单独复制，“复制结果”仍保留 Markdown 原文。
 - 为 AGY 任务结果与「MCP 接入」命令框新增基于纯 JS 引擎的 Shiki 语法高亮（按需加载常见编程语言语法，支持浅色/暗色主题即时切换，避免 MCP 命令框选区溢出）。
 - 优化 AGY 任务页与顶部导航布局：移除 AGY 页面两侧过窄的 `max-w-7xl` 宽度限制并按窗口宽度自适应左侧任务栏，同时去除非 macOS 平台顶部多余的 36px 空白并紧凑化任务头部与提示词卡片排版。
+- 接入工作区统一在线更新模块（`shared/toolbox-updater`）与共享升级弹窗（`shared/toolbox-updater/ui`）：桌面端与无头服务统一从 `https://64.81.112.231:9443/antigravity-tools/latest.json` 检查更新，支持明暗主题自适应弹窗、分片下载、SHA-256 校验与跨平台安装（MSI / DEB / DMG），补齐 `start.sh` / `start.cmd` 启动脚本与 NVIDIA/桌面图标兼容初始化，并完整纳入发布工作台。

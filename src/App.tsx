@@ -15,7 +15,7 @@ import { ApiKeyFun } from './pages/ApiKeyFun';
 import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { MotionConfig } from 'framer-motion';
 import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
@@ -187,16 +187,6 @@ function App() {
       })
     );
 
-    // 监听手动触发自动更新事件
-    unlistenPromises.push(
-      listen('app://trigger-update', () => {
-        console.log('[App] Received app://trigger-update event, showing updater...');
-        setIsManualUpdateTrigger(true);
-        setManualUpdateTriggerSeq((seq) => seq + 1);
-        setShowUpdateNotification(true);
-      })
-    );
-
     // 监听后端全局配置更新事件
     unlistenPromises.push(
       listen('config://updated', async () => {
@@ -283,37 +273,6 @@ function App() {
     };
   }, [fetchCurrentAccount, fetchAccounts, i18n]);
 
-  // Update notification state
-  const [showUpdateNotification, setShowUpdateNotification] = useState(false);
-  const [isManualUpdateTrigger, setIsManualUpdateTrigger] = useState(false);
-  const [manualUpdateTriggerSeq, setManualUpdateTriggerSeq] = useState(0);
-
-  // Check for updates on startup
-  useEffect(() => {
-    const checkUpdates = async () => {
-      try {
-        console.log('[App] Checking if we should check for updates...');
-        const shouldCheck = await invoke<boolean>('should_check_updates');
-        console.log('[App] Should check updates:', shouldCheck);
-
-        if (shouldCheck) {
-          setIsManualUpdateTrigger(false);
-          setShowUpdateNotification(true);
-          // 我们这里只负责显示通知组件，通知组件内部会去调用 check_for_updates
-          // 我们在显示组件后，标记已经检查过了（即便失败或无更新，组件内部也会处理）
-          await invoke('update_last_check_time');
-          console.log('[App] Update check cycle initiated and last check time updated.');
-        }
-      } catch (error) {
-        console.error('Failed to check update settings:', error);
-      }
-    };
-
-    // Delay check to avoid blocking initial render
-    const timer = setTimeout(checkUpdates, 2000);
-    return () => clearTimeout(timer);
-  }, []);
-
   // 官方 Hub 版本提示：只提示，不改变出站指纹（CL 无法自动获取，必须与版本成对校准）
   // 文案走 i18n（hub_update.available），各语言仅翻译尾部说明，版本前缀保持统一
   useEffect(() => {
@@ -398,16 +357,7 @@ function App() {
         <ZoomManager />
         <DebugConsole />
         <SuggestionDeleteThinkingModal />
-        {showUpdateNotification && (
-          <UpdateNotification
-            manualTrigger={isManualUpdateTrigger}
-            manualTriggerSeq={manualUpdateTriggerSeq}
-            onClose={() => {
-              setShowUpdateNotification(false);
-              setIsManualUpdateTrigger(false);
-            }}
-          />
-        )}
+        {isTauri() && <UpdateNotification />}
         <RouterProvider router={router} />
       </AdminAuthGuard>
     </MotionConfig>

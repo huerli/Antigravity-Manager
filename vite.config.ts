@@ -29,6 +29,9 @@ export default defineConfig(async () => ({
       // 3. tell Vite to ignore watching `src-tauri`
       ignored: ["**/src-tauri/**"],
     },
+    fs: {
+      allow: [".", ".."],
+    },
     proxy: {
       "/api/": {
         target: "http://127.0.0.1:8045",

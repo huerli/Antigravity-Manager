@@ -669,6 +669,11 @@ pub fn run() {
     }
 
     let tray_enabled = should_enable_tray();
+    toolbox_updater::ensure_linux_desktop_icon(
+        "antigravity-tools",
+        "Antigravity Tools",
+        include_bytes!("../icons/128x128.png"),
+    );
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -678,7 +683,6 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -704,6 +708,7 @@ pub fn run() {
         }))
         .manage(commands::proxy::ProxyServiceState::new())
         .manage(commands::cloudflared::CloudflaredState::new())
+        .manage(modules::toolbox_update::UpdateTransfer::default())
         .manage(AppRuntimeFlags { tray_enabled })
         .setup(|app| {
             tauri::async_runtime::spawn(agy::restore());
@@ -1015,7 +1020,10 @@ pub fn run() {
             commands::get_antigravity_cli_path,
             commands::get_antigravity_args,
             commands::check_for_updates,
-            commands::check_native_update,
+            modules::toolbox_update::toolbox_check_update,
+            modules::toolbox_update::toolbox_download_update,
+            modules::toolbox_update::toolbox_cancel_update,
+            modules::toolbox_update::toolbox_install_update,
             commands::check_homebrew_installation,
             commands::check_appimage_installation,
             commands::brew_upgrade_cask,
@@ -1181,20 +1189,24 @@ pub fn run() {
                         let _ = modules::lightweight::enter_lightweight_mode_without_saving(app_handle);
                     }
                 }
-                // Prevent app from exiting when window is destroyed in lightweight mode
-                tauri::RunEvent::ExitRequested { api, .. } => {
+                // Prevent app from exiting when window is destroyed in lightweight mode,
+                // while allowing explicit app.exit(code) / app.request_restart() (e.g. updater install).
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
                     let tray_enabled = app_handle
                         .try_state::<AppRuntimeFlags>()
                         .map(|flags| flags.tray_enabled)
                         .unwrap_or(true);
 
-                    if tray_enabled {
+                    if tray_enabled && code.is_none() {
                         api.prevent_exit();
                     }
                 }
                 // Handle app exit - cleanup background tasks and release ports
                 tauri::RunEvent::Exit => {
                     tracing::info!("Application exiting, cleaning up background tasks and releasing ports...");
+                    if let Some(transfer) = app_handle.try_state::<modules::toolbox_update::UpdateTransfer>() {
+                        transfer.cancel();
+                    }
                     tauri::async_runtime::block_on(agy::shutdown());
                     // 尽力把签名缓存队列刷入 SQLite，避免直接退出丢失最近写入。
                     crate::proxy::signature_cache::flush_on_exit();

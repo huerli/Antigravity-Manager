@@ -2,5 +2,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    toolbox_updater::configure_webkit_for_nvidia();
     antigravity_tools_lib::run()
 }

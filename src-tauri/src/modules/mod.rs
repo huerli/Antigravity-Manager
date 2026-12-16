@@ -27,6 +27,7 @@ pub mod security_db;
 pub mod startup_quiet;
 pub mod startup_refresh;
 pub mod token_stats;
+pub mod toolbox_update;
 pub mod tray;
 pub mod update_checker;
 pub mod user_token_db;
