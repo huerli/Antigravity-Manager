@@ -1901,8 +1901,9 @@ impl SystemIntegration for DesktopIntegration {
     }
 }
 
-/// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
-pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
+/// Pure formatting shared with explicit per-account AGY initialization.
+/// The caller chooses the destination. No keychain or file side effects here.
+pub(crate) fn keyring_payload(account: &crate::models::Account) -> Result<String, String> {
     // 1. 构建 Token 的 JSON Payload，并将过期时间戳格式化为符合 RFC3339 的带微秒格式
     let expiry_secs = if account.token.expiry_timestamp > 10_000_000_000 {
         account.token.expiry_timestamp / 1000
@@ -1914,38 +1915,47 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
     let expiry_str = expiry_datetime.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
 
     #[derive(serde::Serialize)]
-    struct KeyringTokenDetails {
-        access_token: String,
-        token_type: String,
-        refresh_token: String,
+    struct KeyringTokenDetails<'a> {
+        access_token: &'a str,
+        token_type: &'a str,
+        refresh_token: &'a str,
         expiry: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         expires_in: Option<i64>,
     }
 
     #[derive(serde::Serialize)]
-    struct KeyringPayload {
-        token: KeyringTokenDetails,
+    struct KeyringPayload<'a> {
+        token: KeyringTokenDetails<'a>,
         auth_method: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        id_token_email: Option<String>,
+        id_token_email: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        id_token: Option<String>,
+        id_token: Option<&'a str>,
     }
 
-    let payload_json = serde_json::to_string(&KeyringPayload {
+    serde_json::to_string(&KeyringPayload {
         token: KeyringTokenDetails {
-            access_token: account.token.access_token.clone(),
-            token_type: "Bearer".to_string(),
-            refresh_token: account.token.refresh_token.clone(),
+            access_token: &account.token.access_token,
+            token_type: "Bearer",
+            refresh_token: &account.token.refresh_token,
             expiry: expiry_str,
             expires_in: Some(3599),
         },
         auth_method: "consumer".to_string(),
-        id_token_email: Some(account.email.clone()),
-        id_token: account.token.id_token.clone(),
+        id_token_email: Some(&account.email),
+        id_token: account.token.id_token.as_deref(),
     })
-    .map_err(|e| format!("Failed to serialize keyring JSON: {}", e))?;
+    .map_err(|e| format!("Failed to serialize keyring JSON: {}", e))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const AGY_KEYRING_ATTRIBUTES: [&str; 4] =
+    ["service", "gemini", "username", "antigravity"];
+
+/// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
+pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
+    let payload_json = keyring_payload(account)?;
 
     crate::modules::logger::log_info(&format!(
         "[Desktop] Writing token to system credential store for: {}",
@@ -2062,7 +2072,7 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
             } else {
                 cmd.arg("--label=gemini");
             }
-            cmd.args(["service", "gemini", "username", "antigravity"]);
+            cmd.args(AGY_KEYRING_ATTRIBUTES);
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());

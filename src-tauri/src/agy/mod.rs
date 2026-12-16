@@ -2,6 +2,7 @@
 #[cfg(target_os = "linux")]
 mod confinement;
 mod db;
+mod initialize;
 #[cfg(target_os = "linux")]
 mod linux;
 mod mcp;
@@ -32,6 +33,9 @@ struct Settings {
     concurrency: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instances: Vec<Instance>,
+    // A transient assertion from the visible account catalog, never stored.
+    #[serde(default, skip_serializing)]
+    expected_bindings: std::collections::HashMap<String, String>,
 }
 
 impl Default for Settings {
@@ -42,6 +46,7 @@ impl Default for Settings {
             port: 8046,
             concurrency: 2,
             instances: Vec::new(),
+            expected_bindings: Default::default(),
         }
     }
 }
@@ -205,7 +210,7 @@ async fn command_identity(mut cmd: tokio::process::Command) -> Result<String, St
     cmd.args(["login", "--status"])
         .kill_on_drop(true)
         .stdin(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
         .await
         .map_err(|_| State::Error)?
@@ -313,8 +318,19 @@ impl Gateway {
             }
             owners
         } else {
-            Owners::bind(&settings)?
+            let current = Owners::bind(&settings)?;
+            if mode == Start::Desktop
+                && (settings.expected_bindings.len() != settings.instances.len()
+                    || settings.instances.iter().any(|item| {
+                        settings.expected_bindings.get(&item.account_id)
+                            != current.keys.get(&item.name)
+                    }))
+            {
+                return Err("AGY_ACCOUNT_CHANGED: refresh the account list".into());
+            }
+            current
         };
+        settings.expected_bindings.clear();
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, settings.port))
             .await
             .map_err(|e| format!("Cannot listen on 127.0.0.1:{} ({e})", settings.port))?;
@@ -526,11 +542,29 @@ pub(crate) async fn agy_dispatch(action: String, args: Value) -> Result<Value, S
     if action == "checked" {
         return Err("Unknown AGY task action".into());
     }
+    if action == "initialize_instance" {
+        if state.settings.enabled || state.live.is_some() {
+            return Err("Stop AGY scheduling before initializing instances".into());
+        }
+        // Own the scheduler lock across setup, never the desktop mutex. A
+        // concurrent enable or migration must fail before any data is moved.
+        let _probe = PROBES
+            .try_acquire()
+            .map_err(|_| "AGY login checks are busy")?;
+        let _owner = db::lock(&db::directory()?)?;
+        drop(state);
+        return tokio::select! {
+            biased;
+            _ = EXITING.cancelled() => Err("AGY scheduler is shutting down".into()),
+            value = initialize::desktop(args) => value,
+        };
+    }
     if action == "check_instance" {
         let _probe = PROBES
             .try_acquire()
             .map_err(|_| "AGY login checks are busy")?;
         let id = args["account_id"].as_str().ok_or("Choose an AGY account")?;
+        let expected = args["binding"].as_str();
         let target = state.live.as_ref().and_then(|live| {
             let instance = state
                 .settings
@@ -541,9 +575,12 @@ pub(crate) async fn agy_dispatch(action: String, args: Value) -> Result<Value, S
             Some((live.scheduler.clone(), instance.name.clone(), key.clone()))
         });
         drop(state);
+        if expected.is_some_and(|binding| target.as_ref().is_some_and(|t| t.2 != binding)) {
+            return Ok(json!({"status":State::Mismatch}));
+        }
         let status = tokio::select! {
             _=EXITING.cancelled()=>return Err("AGY scheduler is shutting down".into()),
-            status=profiles::check(id,target.as_ref().map(|t|t.2.as_str()))=>status,
+            status=profiles::check(id,expected.or_else(||target.as_ref().map(|t|t.2.as_str())))=>status,
         };
         drop(_probe);
         if let Some((scheduler, name, _)) = target {
@@ -560,6 +597,8 @@ const HELP: &str = "AGY local task scheduler (no API proxy)
   antigravity-tools agy-gateway --root <absolute workspace> [--port 8046] [--concurrency 2]
       [--instance name=account-id [--project name=/absolute/path] ...]
   antigravity-tools agy-instances    List eligible managed accounts and isolated login commands
+  antigravity-tools agy-instances --init-all | --init <account-id>
+      Check isolated logins and reuse matching managed grants. Does not enable scheduling.
   antigravity-tools agy-login --account <account-id> [--status|--logout]
   antigravity-tools agy-mcp     Bridge MCP stdio to a running local scheduler
 Without --instance use agy login first. Isolated logins require Linux and an unlocked desktop keyring.
@@ -583,6 +622,18 @@ pub(crate) async fn cli(args: &[String]) -> Result<(), String> {
             serde_json::to_string_pretty(&profiles::catalog()?).map_err(msg)?
         );
         return Ok(());
+    }
+    if args[1] == "agy-instances" {
+        let target = match &args[2..] {
+            [flag] if flag == "--init-all" => None,
+            [flag, id] if flag == "--init" => Some(id.as_str()),
+            _ => return Err(HELP.into()),
+        };
+        return tokio::select! {
+            biased;
+            _ = shutdown_signal() => Err("AGY initialization interrupted".into()),
+            result = initialize::cli(target) => result,
+        };
     }
     if args[1] == "agy-login" {
         if !(4..=5).contains(&args.len()) || args[2] != "--account" {

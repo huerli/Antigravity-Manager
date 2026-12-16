@@ -38,6 +38,8 @@ pub struct TokenResponse {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UserInfo {
     pub email: String,
+    #[serde(default, skip_serializing)]
+    pub verified_email: bool,
     pub name: Option<String>,
     pub given_name: Option<String>,
     pub family_name: Option<String>,
@@ -728,6 +730,45 @@ async fn refresh_access_token_once(
         let status = response.status();
         let error_text = response.text().await.unwrap_or_default();
         Err((Some(status), format!("Refresh failed: {}", error_text)))
+    }
+}
+
+/// Confirm the grant bound to the manager account before an explicit AGY
+/// enrollment. Do not probe alternate OAuth clients, switch accounts, or
+/// forward a provider response body to the UI on failure.
+#[cfg(target_os = "linux")]
+pub(crate) async fn confirm_agy_grant(
+    account: &crate::models::Account,
+) -> Result<Option<TokenResponse>, ()> {
+    let token = &account.token;
+    let key = token
+        .oauth_client_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty());
+    let Ok(client) = select_auth_client(Some(key.unwrap_or(DEFAULT_OAUTH_CLIENT_KEY))) else {
+        return Ok(None);
+    };
+    if !client.is_builtin
+        || client.key != DEFAULT_OAUTH_CLIENT_KEY
+        || token.refresh_token.trim().is_empty()
+    {
+        return Ok(None);
+    }
+    // A direct CLI command runs before the desktop initializes its network
+    // policy. Both OAuth requests must honor the manager's account bindings.
+    if crate::proxy::proxy_pool::get_global_proxy_pool().is_none() {
+        let config = crate::modules::config::load_app_config().map_err(|_| ())?;
+        let pool = config.proxy.proxy_pool;
+        crate::proxy::proxy_pool::GLOBAL_PROXY_POOL.get_or_init(|| {
+            std::sync::Arc::new(crate::proxy::proxy_pool::ProxyPoolManager::new(
+                std::sync::Arc::new(tokio::sync::RwLock::new(pool)),
+            ))
+        });
+    }
+    match refresh_access_token_once(&token.refresh_token, Some(&account.id), &client, None).await {
+        Ok(response) => Ok(Some(response)),
+        Err((Some(code), _)) if matches!(code.as_u16(), 400 | 401 | 403) => Ok(None),
+        Err(_) => Err(()),
     }
 }
 

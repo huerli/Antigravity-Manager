@@ -27,6 +27,7 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
     const [isolated, setIsolated] = useState(items.length > 0);
     const [tab, setTab] = useState<typeof tabs[number]>(instance && data.running ? 'accounts' : 'general');
     const [error, setError] = useState('');
+    const [accountBusy, setAccountBusy] = useState(false);
     const [catalog, setCatalog] = useState<AgyCatalog>();
     const [catalogError, setCatalogError] = useState('');
     const [attempt, setAttempt] = useState(0);
@@ -49,12 +50,24 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
     }, [attempt]);
 
     async function enable() {
+        if (accountBusy || busy || locked) return;
         setError('');
         try {
             const instances = isolated ? items.map(item => ({ ...item, project: item.project.trim() })) : [];
-            if (await run('configure', { root: root.trim(), port: Number(port), concurrency, instances, enabled: true })) close();
+            const settings = { root: root.trim(), port: Number(port), concurrency, instances, enabled: true };
+            if (isolated) {
+                const bindings = new Map(catalog?.accounts.map(account => [account.id, account.binding]));
+                if (instances.some(item => !bindings.get(item.account_id))) {
+                    setError(t('agy.setup.changed'));
+                    return;
+                }
+                // Transient identity checks belong to this request only.
+                const expected_bindings = Object.fromEntries(instances.map(({ account_id }) =>
+                    [account_id, bindings.get(account_id)!]));
+                if (await run('configure', { ...settings, expected_bindings })) close();
+            } else if (await run('configure', settings)) close();
         } catch (err) {
-            setError(String(err));
+            setError(String(err).includes('AGY_ACCOUNT_CHANGED') ? t('agy.setup.changed') : String(err));
         }
     }
 
@@ -67,7 +80,7 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
                     <button className={secondary} disabled={busy} aria-label={t('common.close')} onClick={close}><X size={16} /></button>
                 </header>
                 <div className="flex border-b border-gray-200 dark:border-base-300 px-4 gap-4">
-                    {tabs.map(key => <button key={key} aria-pressed={tab === key} onClick={() => setTab(key)}
+                    {tabs.map(key => <button key={key} disabled={accountBusy} aria-pressed={tab === key} onClick={() => setTab(key)}
                         className={cn('py-2 border-b-2', tab === key ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent')}>
                         {t('agy.tabs.' + key)}{key === 'accounts' && isolated && ' (' + items.length + ')'}
                     </button>)}
@@ -102,7 +115,7 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
                 <section className={cn('min-h-0 flex-1 flex-col overflow-auto', tab === 'accounts' ? 'flex' : 'hidden')}>
                     <div className="grid grid-cols-2 mx-4 mt-3 gap-1 p-1 bg-gray-100 dark:bg-base-200 rounded-lg">
                         {[false, true].map(multi => <button key={String(multi)}
-                            disabled={locked || busy || (multi && catalog?.supported === false)} aria-pressed={isolated === multi}
+                            disabled={locked || busy || accountBusy || (multi && catalog?.supported === false)} aria-pressed={isolated === multi}
                             className={cn(button, 'text-xs', isolated === multi && 'bg-white dark:bg-base-300 shadow-sm')}
                             onClick={() => { setIsolated(multi); setError(''); }}>{t(multi ? 'agy.multi' : 'agy.single')}</button>)}
                     </div>
@@ -110,8 +123,8 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
                         <button className={secondary} onClick={() => setAttempt(n => n + 1)}>{t('common.retry')}</button>
                     </p> : !catalog ? <p className="p-4">{t('common.loading')}</p> : !catalog.supported ?
                         <p className="p-4">{t('agy.unsupported')}</p> :
-                        isolated ? <InstanceAccounts catalog={catalog} items={items} setItems={setItems} locked={locked || busy}
-                            data={data} instance={instance} refresh={refresh} /> :
+                        isolated ? <InstanceAccounts catalog={catalog} items={items} setItems={setItems} locked={locked || busy} saving={busy}
+                            data={data} instance={instance} refresh={refresh} setAccountBusy={setAccountBusy} /> :
                             <div className="p-4 space-y-3">
                                 <p>{t('agy.accountNote')}</p>
                                 <p className={muted}>{t('agy.routing')}</p>
@@ -130,7 +143,7 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
                         <div className="flex items-center justify-between gap-3">
                             <p className={muted} aria-live="polite">{issue ? t(issue) : invalidPort ? t('agy.reserved') :
                                 !root.trim() ? t('agy.setRoot') : t(isolated ? 'agy.multi' : 'agy.single')}</p>
-                            <button className={cn(primary, 'shrink-0')} disabled={busy || !root.trim() || invalidPort || !!issue || (isolated && !catalog)}
+                            <button className={cn(primary, 'shrink-0')} disabled={accountBusy || busy || !root.trim() || invalidPort || !!issue || (isolated && !catalog)}
                                 onClick={enable}>{t('agy.enable')}</button>
                         </div>}
                 </footer>

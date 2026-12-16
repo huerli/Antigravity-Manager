@@ -3416,6 +3416,84 @@ pub fn load_account(account_id: &str) -> Result<Account, String> {
     load_account_at_path(&account_path)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct EnrollmentVersion {
+    id: String,
+    files: [(PathBuf, fs::Metadata); 2],
+}
+
+#[cfg(target_os = "linux")]
+impl EnrollmentVersion {
+    /// Account writes take the index lock before the per-account lock. Never
+    /// wait for either or run network, process, or keyring work under them.
+    /// Recheck the exact versions read (including atomic inode replacements)
+    /// immediately before the single filesystem rename.
+    pub(crate) fn publish(self, staged: &Path, destination: &Path) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::MetadataExt;
+        let lock = get_account_lock(&self.id);
+        let _index = ACCOUNT_INDEX_LOCK
+            .try_lock()
+            .map_err(|_| ErrorKind::WouldBlock)?;
+        let _account = lock.try_lock().map_err(|_| ErrorKind::WouldBlock)?;
+        for (path, old) in self.files {
+            let current = fs::symlink_metadata(path)?;
+            if (old.dev(), old.ino(), old.ctime(), old.ctime_nsec())
+                != (
+                    current.dev(),
+                    current.ino(),
+                    current.ctime(),
+                    current.ctime_nsec(),
+                )
+            {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+        }
+        fs::rename(staged, destination)
+    }
+}
+
+/// Explicit instance enrollment is read-only. In particular it must not use
+/// load_account_at_path's repair / migration writes or create a missing store.
+#[cfg(target_os = "linux")]
+pub(crate) fn enrollment_snapshot(account_id: &str) -> Option<(Account, EnrollmentVersion)> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    if account_id.is_empty()
+        || account_id.len() > 128
+        || !account_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return None;
+    }
+    let base = get_data_dir().ok()?.canonicalize().ok()?;
+    let index = base.join(ACCOUNTS_INDEX);
+    let index_meta = fs::symlink_metadata(&index).ok()?;
+    let dir = base.join(ACCOUNTS_DIR);
+    if !index_meta.is_file() || dir.is_symlink() {
+        return None;
+    }
+    let path = dir.join(format!("{account_id}.json"));
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+        return None;
+    }
+    let mut data = zeroize::Zeroizing::new(Vec::new());
+    file.read_to_end(&mut data).ok()?;
+    let version = EnrollmentVersion {
+        id: account_id.into(),
+        files: [(path, meta), (index, index_meta)],
+    };
+    Some((serde_json::from_slice(&data).ok()?, version))
+}
+
 /// Save account data at specific file path (thread-safe and atomic)
 fn save_account_at_path(account_path: &PathBuf, account: &Account) -> Result<(), String> {
     let _lock = get_account_lock(&account.id);

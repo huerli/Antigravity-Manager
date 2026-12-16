@@ -12,7 +12,7 @@ export type InstanceStatus = 'unchecked' | 'ready' | 'signed_out' | 'mismatch' |
 
 export interface AgyCatalog {
     supported: boolean;
-    accounts: { id: string; label: string; suggested_name: string; login_command: string }[];
+    accounts: { id: string; binding: string; label: string; suggested_name: string; login_command: string }[];
 }
 
 export interface AgySettings {
@@ -61,13 +61,20 @@ type Action = 'configure' | 'agy_submit' | 'agy_continue' | 'agy_cancel' | 'clea
 
 export const pending = (job: AgyJob) => job.status === 'running' || job.status === 'queued';
 
-function dispatch<T>(action: Action | 'snapshot' | 'catalog' | 'check_instance', args: object) {
+function dispatch<T>(action: Action | 'snapshot' | 'catalog' | 'check_instance' | 'initialize_instance', args: object) {
     return invoke<T>('agy_dispatch', { action, args });
 }
 
 export const loadCatalog = () => dispatch<AgyCatalog>('catalog', {});
-export const checkInstance = (account_id: string) =>
-    dispatch<{ status: InstanceStatus }>('check_instance', { account_id });
+export const checkInstance = ({ id, binding }: AgyCatalog['accounts'][number]) =>
+    dispatch<InstanceResult>('check_instance', { account_id: id, binding });
+
+export interface InstanceResult {
+    status: InstanceStatus;
+    source?: 'existing' | 'manager';
+}
+export const initializeInstance = ({ id, binding }: AgyCatalog['accounts'][number]) =>
+    dispatch<InstanceResult>('initialize_instance', { account_id: id, binding });
 
 export function useAgyTasks() {
     const [snapshot, setSnapshot] = useState<AgySnapshot>();

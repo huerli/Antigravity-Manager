@@ -30,6 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Commands:\n  \
             agy-gateway --root <workspace>, agy-mcp   Run or connect to AGY tasks without proxy\n  \
             agy-instances, agy-login --account <id>   Inspect or sign in to isolated AGY instances\n  \
+            agy-instances --init-all | --init <id>   Initialize isolated AGY logins\n  \
             switch, list, current, import, export, sync  (Run 'antigravity-tools help' for CLI command details)\n"
         );
         return Ok(());

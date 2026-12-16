@@ -1,10 +1,12 @@
 //! An instance owns a persistent private HOME and encrypted Secret Service
 //! collection. The *only* item written to the desktop keyring is a random
-//! unlock key for that collection, created during explicit agy-login only.
-//! Nothing here imports credentials from the manager or the user's AGY CLI.
+//! unlock key for that collection, created only on explicit login/enrollment.
+//! An explicit initialization may reuse the matching manager authorization.
+//! The default AGY login and all other accounts' keyrings stay untouched.
 use super::{
     confinement,
-    profiles::{Account, State},
+    initialize::{grant, Source},
+    profiles::{self, Account, State},
 };
 use rand::{distributions::Alphanumeric, Rng};
 use std::{
@@ -28,6 +30,7 @@ const SEND: &str = "/usr/bin/dbus-send";
 const RING: &str = "/usr/bin/gnome-keyring-daemon";
 const SECRET: &str = "/usr/bin/secret-tool";
 const STARTUP: Duration = Duration::from_secs(8);
+const COLLECTION: &str = ".local/share/keyrings/login.keyring";
 
 // Deliberately omit the session bus's usual activation directories. If the
 // private provider dies, D-Bus must not activate a shared replacement.
@@ -181,7 +184,12 @@ async fn send_key(child: &mut Child, key: &[u8]) -> Result<(), State> {
     stdin.write_all(key).await.map_err(|_| State::Error)
 }
 
-async fn unlock_key(key: &str, create: bool) -> Result<Zeroizing<Vec<u8>>, State> {
+struct UnlockKey {
+    bytes: Zeroizing<Vec<u8>>,
+    pending: bool,
+}
+
+async fn unlock_key(key: &str, create: bool) -> Result<UnlockKey, State> {
     let out = desktop_key(key, false)?
         .output()
         .await
@@ -193,16 +201,37 @@ async fn unlock_key(key: &str, create: bool) -> Result<Zeroizing<Vec<u8>>, State
             return Err(State::Error);
         }
         secret.extend(rand::thread_rng().sample_iter(&Alphanumeric).take(64));
-        let mut child = desktop_key(key, true)?.spawn().map_err(|_| State::Error)?;
-        send_key(&mut child, &secret).await?;
-        if !child.wait().await.is_ok_and(|s| s.success()) {
-            return Err(State::Error);
-        }
     }
     if secret.len() != 64 || !secret.iter().all(u8::is_ascii_alphanumeric) {
         return Err(State::Error);
     }
-    Ok(secret)
+    Ok(UnlockKey {
+        bytes: secret,
+        pending: !out.status.success(),
+    })
+}
+
+impl UnlockKey {
+    async fn persist(&self, item: &Account) -> Result<(), State> {
+        if !self.pending {
+            return Ok(());
+        }
+        timeout(STARTUP, async {
+            let mut child = desktop_key(&item.key, true)?
+                .spawn()
+                .map_err(|_| State::Error)?;
+            send_key(&mut child, &self.bytes).await?;
+            if !child.wait().await.is_ok_and(|s| s.success()) {
+                return Err(State::Error);
+            }
+            if unlock_key(&item.key, false).await?.bytes != self.bytes {
+                return Err(State::Error);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| State::Error)?
+    }
 }
 
 pub(super) struct Session {
@@ -215,15 +244,33 @@ pub(super) struct Session {
     _lock: File,
 }
 
-impl Session {
-    async fn open(item: &Account, provision: bool) -> Result<Self, State> {
+// Hold one profile lock across verification, staging and publication. Each
+// session owns a duplicate of the same open file description, not a second
+// lock. A cancelled attempt can never race with another login on this profile.
+struct Profile {
+    home: PathBuf,
+    service: PathBuf,
+    secret: UnlockKey,
+    lock: File,
+}
+
+fn private_tree(path: &Path) -> Result<(), State> {
+    private_dir(path)?;
+    for child in [".config", ".cache", ".local/share", ".local/state", "tmp"] {
+        private_dir(&path.join(child))?;
+    }
+    Ok(())
+}
+
+impl Profile {
+    async fn acquire(item: &Account, provision: bool) -> Result<Self, State> {
         if !supported() {
             return Err(State::Unsupported);
         }
         let base = base()?;
         let dir = base.join(&item.key);
         let service = dir.join("secrets");
-        let collection = service.join(".local/share/keyrings/login.keyring");
+        let collection = service.join(COLLECTION);
         if !provision && !collection.try_exists().map_err(|_| State::Error)? {
             return Err(State::SignedOut);
         }
@@ -243,20 +290,33 @@ impl Session {
             _ => State::Error,
         })?;
         let home = dir.join("home");
-        for path in [&home, &service] {
-            private_dir(path)?;
-            for child in [".config", ".cache", ".local/share", ".local/state", "tmp"] {
-                private_dir(&path.join(child))?;
-            }
-        }
+        private_tree(&home)?;
+        private_tree(&service)?;
         private_dir(&service.join(".local/share/keyrings"))?;
-        if collection.is_symlink() {
+        if collection.is_symlink() || (collection.exists() && !collection.is_file()) {
             return Err(State::Error);
         }
         let create = provision && !collection.try_exists().map_err(|_| State::Error)?;
         let secret = timeout(STARTUP, unlock_key(&item.key, create))
             .await
             .map_err(|_| State::Error)??;
+        Ok(Self {
+            home,
+            service,
+            secret,
+            lock,
+        })
+    }
+}
+
+impl Session {
+    async fn open(item: &Account, provision: bool) -> Result<Self, State> {
+        let profile = Profile::acquire(item, provision).await?;
+        profile.secret.persist(item).await?;
+        Self::connect(&profile, &profile.service, &profile.home).await
+    }
+
+    async fn connect(profile: &Profile, service: &Path, home: &Path) -> Result<Self, State> {
         let run = tempfile::Builder::new()
             .prefix("agt-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -268,7 +328,7 @@ impl Session {
         let conf = run.path().join("session.conf");
         fs::write(&conf, POLICY).map_err(|_| State::Error)?;
         let mut bus_cmd = Command::new(BUS);
-        private_env(&mut bus_cmd, &service, run.path(), &address);
+        private_env(&mut bus_cmd, service, run.path(), &address);
         let bus = bus_cmd
             .arg(format!("--config-file={}", conf.display()))
             .arg("--nofork")
@@ -283,11 +343,11 @@ impl Session {
             ring: None,
             bus,
             run,
-            home,
+            home: home.to_owned(),
             address,
-            _lock: lock,
+            _lock: profile.lock.try_clone().map_err(|_| State::Error)?,
         };
-        timeout(STARTUP, session.start(&service, &secret))
+        timeout(STARTUP, session.start(service, &profile.secret.bytes))
             .await
             .map_err(|_| State::Error)??;
         Ok(session)
@@ -373,6 +433,28 @@ impl Session {
         Ok(())
     }
 
+    async fn store_verified(&self, grant: &grant::Verified) -> Result<(), State> {
+        let mut cmd = Command::new(SECRET);
+        private_env(&mut cmd, &self.home, self.run.path(), &self.address);
+        let mut child = cmd
+            .args([
+                "store",
+                "--collection=/org/freedesktop/secrets/collection/login",
+                "--label=Antigravity CLI",
+            ])
+            .args(crate::modules::integration::AGY_KEYRING_ATTRIBUTES)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| State::Error)?;
+        send_key(&mut child, grant.payload.as_bytes()).await?;
+        if !child.wait().await.is_ok_and(|s| s.success()) {
+            return Err(State::Error);
+        }
+        Ok(())
+    }
+
     pub async fn verified(item: &Account, exe: &Path) -> Result<Self, State> {
         let session = Self::open(item, false).await?;
         if let Err(e) = session.verify(item, exe).await {
@@ -402,6 +484,79 @@ impl Session {
             let _ = timeout(Duration::from_secs(2), child.wait()).await;
         }
     }
+}
+
+pub(super) async fn initialize(item: &Account, exe: &Path) -> Result<Source, State> {
+    let profile = Profile::acquire(item, true).await?;
+    let destination = profile.service.join(COLLECTION);
+    let has_collection = destination.try_exists().map_err(|_| State::Error)?;
+    if has_collection {
+        let existing = Session::connect(&profile, &profile.service, &profile.home).await?;
+        let current = existing.verify(item, exe).await;
+        existing.close().await;
+        match current {
+            Ok(()) => {
+                profiles::account(&item.id, Some(&item.key))?;
+                return Ok(Source::Existing);
+            }
+            Err(State::SignedOut) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    let grant = timeout(Duration::from_secs(30), grant::confirm(item))
+        .await
+        .map_err(|_| State::Error)??;
+
+    // Work only in a short-lived, separate Secret Service on the same volume.
+    // Preserve unrelated items in the encrypted collection. Never copy the
+    // desktop keyring, write an AGY fallback file or change the active account.
+    let stage = tempfile::Builder::new()
+        .prefix(".enroll-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(&profile.service)
+        .map_err(|_| State::Error)?;
+    let service = stage.path().join("secrets");
+    let home = stage.path().join("home");
+    private_tree(&service)?;
+    private_tree(&home)?;
+    private_dir(&service.join(".local/share/keyrings"))?;
+    let staged = service.join(COLLECTION);
+    if has_collection {
+        if !destination.is_file() || destination.is_symlink() {
+            return Err(State::Error);
+        }
+        fs::copy(&destination, &staged).map_err(|_| State::Error)?;
+    }
+    let writer = Session::connect(&profile, &service, &home).await?;
+    let write = timeout(STARTUP, writer.store_verified(&grant)).await;
+    writer.close().await;
+    write.map_err(|_| State::Error)??;
+
+    // A fresh Secret Service and empty CLI home verify persistence, not just
+    // the writer's in-memory view. No await between the last check and rename.
+    let verify = Session::connect(&profile, &service, &home).await?;
+    let result = verify.verify(item, exe).await;
+    verify.close().await;
+    result?;
+    if !staged.is_file() || staged.is_symlink() {
+        return Err(State::Error);
+    }
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).map_err(|_| State::Error)?;
+    if profile.secret.pending {
+        grant.recheck(item)?;
+        profile.secret.persist(item).await?;
+    }
+    grant
+        .recheck(item)?
+        .publish(&staged, &destination)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                State::Busy
+            } else {
+                State::Error
+            }
+        })?;
+    Ok(Source::Manager)
 }
 
 pub(super) async fn login(item: &Account, action: &str) -> Result<(), String> {

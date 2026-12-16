@@ -4,7 +4,14 @@
 
 Install a build of this branch and the official AGY CLI. Open **AGY Tasks**, choose a trusted workspace in settings, and enable scheduling after signing in. The API proxy can stay off. An existing Orca or Codex `agy-local` registration works in both modes.
 
-- **Isolated accounts on Linux**. Stop scheduling, open the accounts tab in AGY settings and select multiple accounts. Name the instances and run each copied login command in a terminal. Sign in to the matching account with the official CLI and verify each login. Optionally bind project folders, then save and start. Run `antigravity-tools agy-instances` to list login commands. Each instance runs one task at a time. This requires Landlock ABI 3+, D-Bus, GNOME Keyring, secret-tool and an unlocked desktop keyring.
+- **Isolated accounts on Linux**. Stop scheduling. In the accounts tab, select isolated mode and initialize all instances. Existing matching sessions stay in place. New logins can reuse managed authorizations after both Google and the official CLI verify the identity. Sign in manually for any accounts that still need it. Review the names and optional project bindings, then save and start. Each instance runs one task at a time. This requires Landlock ABI 3+, D-Bus, GNOME Keyring, secret-tool and an unlocked desktop keyring.
+
+To prepare all logins without changing scheduler settings, stop scheduling and run this command as the desktop user. It leaves isolated scheduling off.
+
+```bash
+antigravity-tools agy-instances --init-all
+```
+
 - **Single CLI**. Leave the instance list empty to use the current official AGY login. On Linux or macOS you can also start a standalone scheduler from a trusted project directory.
 
 ```bash

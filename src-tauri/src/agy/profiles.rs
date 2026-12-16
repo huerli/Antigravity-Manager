@@ -1,5 +1,5 @@
-//! The manager supplies an expected identity, never a login or token. The local
-//! alias is a routing name only. Persistent storage is bound to both ID and email.
+//! Discovery, scheduling and login checks use only the manager index. Explicit
+//! enrollment is separate. Storage follows the identity, never the local alias.
 use super::{db::Store, mcp, queue, Settings, TaskRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -8,6 +8,8 @@ use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
+
+pub(super) const LIMIT: usize = 128;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +65,12 @@ pub(super) struct Account {
     pub identity: String,
     pub key: String,
     state: State,
+}
+
+impl Account {
+    pub(super) fn suggested_name(&self) -> String {
+        format!("agy-{}", &self.key[..8])
+    }
 }
 
 fn index() -> Result<Vec<Account>, String> {
@@ -125,13 +133,19 @@ fn index() -> Result<Vec<Account>, String> {
     Ok(accounts)
 }
 
-pub(super) fn catalog() -> Result<Value, String> {
-    let cmd = super::quoted_executable()?;
-    let accounts: Vec<_> = index()?
+pub(super) fn eligible() -> Result<Vec<Account>, String> {
+    Ok(index()?
         .into_iter()
         .filter(|a| a.state != State::Disabled)
+        .collect())
+}
+
+pub(super) fn catalog() -> Result<Value, String> {
+    let cmd = super::quoted_executable()?;
+    let accounts: Vec<_> = eligible()?
+        .into_iter()
         .map(|a| {
-            json!({"id":a.id,"label":a.label,"suggested_name":format!("agy-{}",&a.key[..8]),
+            json!({"id":a.id,"label":a.label,"binding":a.key,"suggested_name":a.suggested_name(),
                "login_command":format!("{cmd} agy-login --account '{}'",a.id)})
         })
         .collect();
@@ -186,7 +200,7 @@ pub(super) fn validate(settings: &mut Settings) -> Result<(), String> {
     if settings.instances.is_empty() {
         return Ok(());
     }
-    if settings.root.is_empty() || settings.instances.len() > 128 {
+    if settings.root.is_empty() || settings.instances.len() > LIMIT {
         return Err("Choose a workspace and at most 128 instances".into());
     }
     let root = Path::new(&settings.root);
