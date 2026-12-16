@@ -1,5 +1,8 @@
 //! One serial owner of the FIFO and its SQLite journal. No locks span AGY I/O.
-use super::{db::Store, login_id, worker, Job, Outcome, Progress, Settings, Status, TaskRequest};
+use super::{
+    db::Store, login_id, profiles, worker, Job, Outcome, Owners, Progress, Settings, State, Status,
+    TaskRequest,
+};
 use futures::FutureExt;
 use serde_json::{json, Value};
 use std::{
@@ -39,7 +42,7 @@ impl Scheduler {
         store: Store,
         settings: Settings,
         exe: PathBuf,
-        owner: String,
+        owners: Owners,
         stop: CancellationToken,
     ) -> (Arc<Self>, JoinHandle<Result<(), String>>) {
         let (tx, rx) = mpsc::channel(64);
@@ -47,7 +50,8 @@ impl Scheduler {
             store,
             settings,
             exe,
-            owner,
+            owners,
+            states: HashMap::new(),
             pending: VecDeque::new(),
             running: HashMap::new(),
             tasks: JoinSet::new(),
@@ -70,7 +74,8 @@ struct Queue {
     store: Store,
     settings: Settings,
     exe: PathBuf,
-    owner: String,
+    owners: Owners,
+    states: HashMap<String, State>,
     pending: VecDeque<Job>,
     running: HashMap<String, Active>,
     tasks: JoinSet<(String, Result<Outcome, String>)>,
@@ -106,7 +111,7 @@ impl Queue {
         let mut cleanup = Ok(());
         while let Some(mut job) = self.pending.pop_front() {
             job.finish(Status::Cancelled, None);
-            if let Err(error) = self.store.save(&job, &self.owner) {
+            if let Err(error) = self.save(&job) {
                 cleanup = Err(error);
             }
         }
@@ -127,7 +132,14 @@ impl Queue {
     ) -> Result<(), String> {
         loop {
             while !stop.is_cancelled() && self.running.len() < self.settings.concurrency {
-                let Some(job) = self.pending.pop_front() else {
+                // FIFO within an account. A second turn on busy A must not block B.
+                let next = self.pending.iter().position(|j| {
+                    j.request
+                        .instance
+                        .as_deref()
+                        .is_none_or(|name| !self.busy(name))
+                });
+                let Some(job) = next.and_then(|i| self.pending.remove(i)) else {
                     break;
                 };
                 self.launch(job)?;
@@ -151,9 +163,29 @@ impl Queue {
         }
     }
 
+    fn busy(&self, name: &str) -> bool {
+        self.running
+            .values()
+            .any(|a| a.job.request.instance.as_deref() == Some(name))
+    }
+
+    fn save(&mut self, job: &Job) -> Result<(), String> {
+        self.store
+            .save(job, self.owners.owner(job.request.instance.as_deref())?)
+    }
+
     fn scope(&self, id: &str) -> Result<Job, String> {
-        let (job, owner) = self.store.load(id)?;
-        if owner != self.owner
+        let (mut job, owner) = self.store.load(id)?;
+        if job.request.instance.is_some() {
+            let instance = self
+                .settings
+                .instances
+                .iter()
+                .find(|i| self.owners.keys.get(&i.name) == Some(&owner))
+                .ok_or("AGY instance is no longer configured")?;
+            job.request.instance = Some(instance.name.clone());
+        }
+        if self.owners.owner(job.request.instance.as_deref())? != owner
             || !Path::new(&job.request.workspace).starts_with(&self.settings.root)
         {
             return Err("Task belongs to another login or workspace".into());
@@ -169,6 +201,9 @@ impl Queue {
                 self.enqueue(request, None, None)
             }
             "agy_continue" => {
+                if args.get("instance").is_some() {
+                    return Err("Cannot change instance on a follow-up".into());
+                }
                 let job = self.scope(id)?;
                 let session = job
                     .session_id
@@ -178,7 +213,10 @@ impl Queue {
                     .pending
                     .iter()
                     .chain(self.running.values().map(|r| &r.job))
-                    .any(|j| j.session_id.as_deref() == Some(&session))
+                    .any(|j| {
+                        j.request.instance == job.request.instance
+                            && j.session_id.as_deref() == Some(&session)
+                    })
                 {
                     return Err("This AGY conversation is already busy".into());
                 }
@@ -195,7 +233,7 @@ impl Queue {
                     active.cancel.cancel();
                 } else if let Some(i) = self.pending.iter().position(|j| j.id == id) {
                     job.finish(Status::Cancelled, None);
-                    self.store.save(&job, &self.owner)?;
+                    self.save(&job)?;
                     self.pending.remove(i);
                 } else if job.status != Status::Cancelled {
                     return Err("Task already finished".into());
@@ -205,7 +243,7 @@ impl Queue {
             "agy_status" | "agy_result" => {
                 let mut job = self.scope(id)?;
                 self.decorate(&mut job, name == "agy_result");
-                let mut data = json!({"id":job.id,"status":job.status,"created_at":job.created_at,
+                let mut data = json!({"id":job.id,"instance":job.request.instance,"status":job.status,"created_at":job.created_at,
                     "started_at":job.started_at,"finished_at":job.finished_at,"error":job.error});
                 if name == "agy_result" {
                     data["text"] = Value::String(job.text);
@@ -218,17 +256,27 @@ impl Queue {
                     .values()
                     .map(|r| {
                         let pid = r.progress.borrow().pid;
-                        json!({"id":r.job.id,"pid":pid,"rss_bytes":pid.and_then(memory),
+                        json!({"id":r.job.id,"instance":r.job.request.instance,"pid":pid,"rss_bytes":pid.and_then(memory),
                         "started_at":r.job.started_at,"model":r.job.request.model})
                     })
                     .collect();
                 Ok(
                     json!({"concurrency":self.settings.concurrency,"running":workers.len(),
-                    "queued":self.pending.len(),"workers":workers}),
+                    "queued":self.pending.len(),"workers":workers,"instances":instances(&self.settings,Some(self))}),
                 )
             }
-            "snapshot" => snapshot(&self.store, &args, Some(self)),
-            "clear" => Ok(json!({"deleted":self.store.clear()?})),
+            "checked" => {
+                let name = self.settings.selected(&args)?.ok_or("Missing instance")?;
+                if !self.busy(name) {
+                    self.states.insert(
+                        name.to_owned(),
+                        serde_json::from_value(args["status"].clone()).map_err(super::db::msg)?,
+                    );
+                }
+                Ok(Value::Null)
+            }
+            "snapshot" => snapshot(&self.store, &self.settings, &self.owners, &args, Some(self)),
+            "clear" => clear(&self.store, &self.settings, &self.owners, &args),
             _ => Err("Unknown AGY task action".into()),
         }
     }
@@ -242,7 +290,13 @@ impl Queue {
         if self.pending.len() >= 32 {
             return Err("AGY queue full (32 waiting)".into());
         }
+        let original = parent_id.as_ref().map(|_| request.workspace.clone());
         request.validate(Path::new(&self.settings.root))?;
+        if original.is_some_and(|path| path != request.workspace) {
+            return Err("Original AGY workspace changed. Start a new task.".into());
+        }
+        self.settings.route(&mut request)?;
+        let instance = request.instance.clone();
         let id = uuid::Uuid::new_v4().to_string();
         let job = Job {
             id: id.clone(),
@@ -258,15 +312,15 @@ impl Queue {
             text: String::new(),
             error: None,
         };
-        self.store.save(&job, &self.owner)?;
+        self.save(&job)?;
         self.pending.push_back(job);
-        Ok(json!({"id":id,"status":"queued"}))
+        Ok(json!({"id":id,"instance":instance,"status":"queued"}))
     }
 
     fn launch(&mut self, mut job: Job) -> Result<(), String> {
         job.started_at = Some(chrono::Utc::now().timestamp_millis());
         job.status = Status::Running;
-        self.store.save(&job, &self.owner)?;
+        self.save(&job)?;
         let (progress, rx) = watch::channel(Progress::default());
         let cancel = CancellationToken::new();
         let id = job.id.clone();
@@ -280,13 +334,57 @@ impl Queue {
                 cancel: cancel.clone(),
             },
         );
-        let (exe, root, owner) = (
-            self.exe.clone(),
-            self.settings.root.clone(),
-            self.owner.clone(),
-        );
+        let exe = self.exe.clone();
+        let root = self.settings.root.clone();
+        let instance = request
+            .instance
+            .as_ref()
+            .and_then(|n| self.settings.instances.iter().find(|i| &i.name == n))
+            .cloned();
+        let owner = self.owners.owner(request.instance.as_deref())?.to_owned();
         self.tasks.spawn(async move {
             let turn = async {
+                if let Some(instance) = instance {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let open = async {
+                            let account = profiles::account(&instance.account_id, Some(&owner))?;
+                            let session = super::linux::Session::for_task(&account, &exe).await?;
+                            // The index may change while the keyring was being unlocked.
+                            profiles::account(&instance.account_id, Some(&owner))?;
+                            Ok::<_, State>(session)
+                        };
+                        let session = tokio::select! {
+                            _=cancel.cancelled()=>return Err("cancelled".into()),
+                            result=open=>match result {
+                                Ok(session)=>session,
+                                Err(state)=>{
+                                    progress.send_modify(|p|p.auth=Some(state));
+                                    return Err(state.message().into())
+                                }
+                            }
+                        };
+                        progress.send_modify(|p| p.auth = Some(State::Ready));
+                        let result = async {
+                            check_workspace(&request, &root)?;
+                            let cmd = session
+                                .command(&exe, Some(Path::new(&request.workspace)))
+                                .map_err(State::message)?;
+                            worker::run(cmd, &request, resume.as_deref(), cancel, progress).await
+                        }
+                        .await;
+                        session.close().await;
+                        return result;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = instance;
+                        return Err(State::Unsupported.message().into());
+                    }
+                }
+                if request.instance.is_some() {
+                    return Err("Invalid AGY instance".into());
+                }
                 let current = tokio::select! {
                     _=cancel.cancelled()=>return Err("cancelled".into()),
                     current=login_id(&exe)=>current.map_err(|_|super::LOGIN_CHANGED.to_owned())?,
@@ -294,11 +392,15 @@ impl Queue {
                 if current != owner {
                     return Err(super::LOGIN_CHANGED.into());
                 }
-                // Recheck after waiting in the queue, including symlink replacements.
-                if directory(&request.workspace, Some(Path::new(&root)))? != request.workspace {
-                    return Err("Workspace changed while waiting".into());
-                }
-                worker::run(&exe, &request, resume.as_deref(), cancel, progress).await
+                check_workspace(&request, &root)?;
+                worker::run(
+                    super::native_command(&exe).map_err(super::db::msg)?,
+                    &request,
+                    resume.as_deref(),
+                    cancel,
+                    progress,
+                )
+                .await
             };
             let outcome = AssertUnwindSafe(turn)
                 .catch_unwind()
@@ -314,6 +416,9 @@ impl Queue {
             return Ok(());
         };
         let mut job = active.job;
+        if let (Some(name), Some(state)) = (&job.request.instance, active.progress.borrow().auth) {
+            self.states.insert(name.clone(), state);
+        }
         job.text = active.progress.borrow().text.clone();
         if active.cancel.is_cancelled() {
             job.finish(Status::Cancelled, None);
@@ -329,7 +434,7 @@ impl Queue {
                 Err(e) => job.finish(Status::Failed, Some(e)),
             }
         }
-        self.store.save(&job, &self.owner)
+        self.save(&job)
     }
 
     fn decorate(&self, job: &mut Job, full: bool) {
@@ -367,34 +472,89 @@ fn memory(pid: u32) -> Option<u64> {
     }
 }
 
-fn snapshot(store: &Store, args: &Value, queue: Option<&Queue>) -> Result<Value, String> {
-    let mut jobs = store.list()?;
-    let mut selected = args["id"]
-        .as_str()
-        .filter(|id| jobs.iter().any(|j| j.id == *id))
-        .map(|id| {
-            store.load(id).map(|(mut job, owner)| {
-                if queue.is_none_or(|q| {
-                    q.owner != owner
-                        || !Path::new(&job.request.workspace).starts_with(&q.settings.root)
-                }) {
-                    job.session_id = None;
-                }
-                job
-            })
-        })
-        .transpose()?;
-    if let Some(queue) = queue {
-        for job in &mut jobs {
-            queue.decorate(job, false);
-        }
-        if let Some(job) = &mut selected {
-            queue.decorate(job, true);
-        }
+fn check_workspace(request: &TaskRequest, root: &str) -> Result<(), String> {
+    // Recheck after waiting in the queue, including symlink replacements.
+    if directory(&request.workspace, Some(Path::new(root)))? != request.workspace {
+        return Err("Workspace changed while waiting".into());
     }
-    Ok(json!({"jobs":jobs,"selected":selected}))
+    Ok(())
 }
 
-pub(super) fn offline(store: &Store, args: &Value) -> Result<Value, String> {
-    snapshot(store, args, None)
+fn instances(settings: &Settings, queue: Option<&Queue>) -> Vec<Value> {
+    settings.instances.iter().map(|i|{
+        let matches=|j:&Job|j.request.instance.as_ref()==Some(&i.name);
+        let active=queue.and_then(|q|q.running.values().find(|a|matches(&a.job)));
+        let queued=queue.map_or(0,|q|q.pending.iter().filter(|j|matches(j)).count());
+        let status=active.and_then(|a|a.progress.borrow().auth)
+            .or_else(||queue.and_then(|q|q.states.get(&i.name).copied())).unwrap_or_default();
+        json!({"name":i.name,"status":status,"running":usize::from(active.is_some()),"queued":queued,
+               "project":i.project})
+    }).collect()
+}
+
+pub(super) fn clear(
+    store: &Store,
+    settings: &Settings,
+    owners: &Owners,
+    args: &Value,
+) -> Result<Value, String> {
+    if !settings.instances.is_empty() && args["instance"].as_str().is_none() {
+        return Err("Choose an AGY instance to clear".into());
+    }
+    let name = settings.selected(args)?;
+    let deleted = store.clear(owners.owner(name)?)?;
+    Ok(json!({"deleted":deleted}))
+}
+
+fn snapshot(
+    store: &Store,
+    settings: &Settings,
+    owners: &Owners,
+    args: &Value,
+    queue: Option<&Queue>,
+) -> Result<Value, String> {
+    let name = settings.selected(args)?;
+    let owner = owners.owner(name).ok();
+    let mut jobs = match owner {
+        Some(key) => store.list(Some(key))?,
+        None => Vec::new(),
+    };
+    // Aliases can change. Only the verified, persistent owner can select a row.
+    for job in &mut jobs {
+        job.request.instance = name.map(str::to_owned);
+        if let Some(q) = queue {
+            q.decorate(job, false)
+        }
+    }
+    let selected = if let Some(id) = args["id"]
+        .as_str()
+        .filter(|id| jobs.iter().any(|j| j.id == *id))
+    {
+        let (mut job, key) = store.load(id)?;
+        if owner != Some(key.as_str()) {
+            return Err("Task owner changed".into());
+        }
+        job.request.instance = name.map(str::to_owned);
+        if let Some(q) = queue {
+            q.decorate(&mut job, true)
+        }
+        if queue.is_none()
+            || check_workspace(&job.request, &settings.root).is_err()
+            || settings.route(&mut job.request.clone()).is_err()
+        {
+            job.session_id = None;
+        }
+        Some(job)
+    } else {
+        None
+    };
+    Ok(
+        json!({"jobs":jobs,"selected":selected,"instances":instances(settings,queue),
+        "resolved_instance":name,"total_running":queue.map_or(0,|q|q.running.len()),
+        "total_queued":queue.map_or(0,|q|q.pending.len())}),
+    )
+}
+
+pub(super) fn offline(store: &Store, settings: &Settings, args: &Value) -> Result<Value, String> {
+    snapshot(store, settings, &Owners::load(store)?, args, None)
 }

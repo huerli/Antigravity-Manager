@@ -1,14 +1,19 @@
 //! Agent tasks use the official AGY runtime, independently of the API proxy.
+#[cfg(target_os = "linux")]
+mod confinement;
 mod db;
+#[cfg(target_os = "linux")]
+mod linux;
 mod mcp;
+mod profiles;
 mod queue;
 mod worker;
 
 use db::{msg, Store};
+use profiles::{Instance, Owners, State};
 use queue::Scheduler;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -25,6 +30,8 @@ struct Settings {
     root: String,
     port: u16,
     concurrency: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    instances: Vec<Instance>,
 }
 
 impl Default for Settings {
@@ -34,6 +41,7 @@ impl Default for Settings {
             root: String::new(),
             port: 8046,
             concurrency: 2,
+            instances: Vec::new(),
         }
     }
 }
@@ -46,12 +54,14 @@ impl Settings {
         if self.enabled || !self.root.is_empty() {
             self.root = queue::directory(&self.root, None)?;
         }
-        Ok(())
+        profiles::validate(self)
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct TaskRequest {
+    #[serde(default)]
+    instance: Option<String>,
     workspace: String,
     task: String,
     model: Option<String>,
@@ -85,6 +95,7 @@ impl TaskRequest {
 
 #[derive(Default, Clone)]
 struct Progress {
+    auth: Option<State>,
     pid: Option<u32>,
     session_id: Option<String>,
     text: String,
@@ -185,15 +196,30 @@ fn native_command(exe: &Path) -> std::io::Result<tokio::process::Command> {
 }
 
 async fn login_id(exe: &Path) -> Result<String, String> {
-    let mut cmd = native_command(exe).map_err(msg)?;
+    command_identity(native_command(exe).map_err(msg)?)
+        .await
+        .map_err(|_| "Cannot verify AGY login. Run agy login in the official CLI.".into())
+}
+
+async fn command_identity(mut cmd: tokio::process::Command) -> Result<String, State> {
     cmd.args(["login", "--status"])
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     let output = tokio::time::timeout(Duration::from_secs(8), cmd.output())
         .await
-        .map_err(|_| "AGY login check timed out")?
-        .map_err(msg)?;
+        .map_err(|_| State::Error)?
+        .map_err(|_| State::Error)?;
+    if output.status.code() == Some(1) {
+        let message = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        return Err(
+            if message.contains("not signed in") && !message.contains("keyring") {
+                State::SignedOut
+            } else {
+                State::Error
+            },
+        );
+    }
     // Use a fingerprint, not an email, to bind follow-ups and pending jobs.
     // Never read CLI credentials or copy a token out of the account manager.
     let line = String::from_utf8_lossy(&output.stdout);
@@ -202,12 +228,13 @@ async fn login_id(exe: &Path) -> Result<String, String> {
         .strip_prefix("Signed in as ")
         .and_then(|s| s.split_whitespace().next())
         .filter(|s| output.status.success() && s.contains('@') && !line.trim().contains('\n'))
-        .ok_or("Cannot verify AGY login. Run agy login in the official CLI.")?;
-    Ok(format!("{:x}", Sha256::digest(identity.to_lowercase())))
+        .ok_or(State::Error)?;
+    Ok(profiles::fingerprint(identity))
 }
 
 struct Live {
     _owner: std::fs::File,
+    owners: Owners,
     stop: CancellationToken,
     scheduler: Arc<Scheduler>,
     engine: JoinHandle<Result<(), String>>,
@@ -247,8 +274,11 @@ impl Gateway {
             return Err("Stop scheduling before changing the configuration".into());
         }
         let expected_root = settings.root.clone();
+        let expected_instances = settings.instances.clone();
         settings.validate()?;
-        if mode == Start::Restore && settings.root != expected_root {
+        if mode == Start::Restore
+            && (settings.root != expected_root || settings.instances != expected_instances)
+        {
             return Err("Authorized directory changed. Re-enable AGY scheduling.".into());
         }
         let dir = db::directory()?;
@@ -260,15 +290,31 @@ impl Gateway {
             .cli
             .clone()
             .ok_or("Set the path to the native AGY executable in Settings")?;
-        let login = login_id(&exe).await;
-        self.signed_in = Some(login.is_ok());
-        let login = login?;
-        if mode == Start::Restore
-            && store.get("login")?.as_ref().and_then(Value::as_str) != Some(&login)
-        {
-            self.signed_in = Some(false);
-            return Err(LOGIN_CHANGED.into());
-        }
+        self.signed_in = None;
+        let owners = if settings.instances.is_empty() {
+            let login = login_id(&exe).await;
+            self.signed_in = Some(login.is_ok());
+            let login = login?;
+            if mode == Start::Restore
+                && store.get("login")?.as_ref().and_then(Value::as_str) != Some(&login)
+            {
+                self.signed_in = Some(false);
+                return Err(LOGIN_CHANGED.into());
+            }
+            Owners {
+                login: Some(login),
+                ..Owners::default()
+            }
+        } else if mode == Start::Restore {
+            let mut owners = Owners::load(&store)?;
+            owners.login = None;
+            for item in &settings.instances {
+                owners.owner(Some(&item.name))?;
+            }
+            owners
+        } else {
+            Owners::bind(&settings)?
+        };
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, settings.port))
             .await
             .map_err(|e| format!("Cannot listen on 127.0.0.1:{} ({e})", settings.port))?;
@@ -277,14 +323,13 @@ impl Gateway {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        if mode == Start::Desktop {
-            store.put("login", &json!(login))?;
-            store.put("settings", &json!(settings))?;
-        }
         let endpoint = db::Endpoint::publish(&dir, settings.port, &secret)?;
+        if mode == Start::Desktop {
+            store.configure(&settings, &owners)?;
+        }
         let stop = CancellationToken::new();
         let (scheduler, engine) =
-            Scheduler::start(store, settings.clone(), exe, login, stop.clone());
+            Scheduler::start(store, settings.clone(), exe, owners.clone(), stop.clone());
         let control = stop.clone();
         let handle = scheduler.clone();
         let server = tokio::spawn(async move {
@@ -297,6 +342,7 @@ impl Gateway {
         });
         self.live = Some(Live {
             _owner: owner,
+            owners,
             stop,
             scheduler,
             engine,
@@ -330,7 +376,11 @@ impl Gateway {
         let dir = db::directory()?;
         let _owner = db::lock(&dir)?;
         let mut store = Store::open(&dir)?;
-        store.put("settings", &json!(settings))?;
+        if !self.settings.enabled && settings.instances != self.settings.instances {
+            store.configure(&settings, &Owners::bind(&settings)?)?;
+        } else {
+            store.put("settings", &json!(settings))?;
+        }
         self.settings = settings;
         self.error = None;
         store.recover()?;
@@ -359,17 +409,21 @@ impl Gateway {
             live.scheduler.call(action, args).await?
         } else {
             match action {
-                "snapshot" => queue::offline(&Store::open(&db::directory()?)?, &args)?,
+                "snapshot" => {
+                    queue::offline(&Store::open(&db::directory()?)?, &self.settings, &args)?
+                }
                 "clear" => {
                     let dir = db::directory()?;
                     let _owner = db::lock(&dir)?;
-                    json!({"deleted":Store::open(&dir)?.clear()?})
+                    let store = Store::open(&dir)?;
+                    queue::clear(&store, &self.settings, &Owners::load(&store)?, &args)?
                 }
                 _ => return Err("Enable AGY scheduling first".into()),
             }
         };
         if action == "snapshot" {
             result["settings"] = json!(self.settings);
+            result["settings"]["instances"] = json!(self.settings.instances);
             result["running"] = json!(self.live.is_some());
             result["signed_in"] = json!(self.signed_in);
             result["error"] = json!(self.error);
@@ -381,6 +435,13 @@ impl Gateway {
 }
 
 fn install_command() -> Result<String, String> {
+    Ok(format!(
+        "codex mcp add agy-local -- {} agy-mcp",
+        quoted_executable()?
+    ))
+}
+
+fn quoted_executable() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(msg)?;
     #[cfg(target_os = "linux")]
     let exe = std::env::var_os("APPIMAGE")
@@ -392,15 +453,17 @@ fn install_command() -> Result<String, String> {
     let quoted = path.replace('\'', "''");
     #[cfg(not(windows))]
     let quoted = path.replace('\'', r"'\''");
-    Ok(format!("codex mcp add agy-local -- '{quoted}' agy-mcp"))
+    Ok(format!("'{quoted}'"))
 }
 
-static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXITING: std::sync::LazyLock<CancellationToken> =
+    std::sync::LazyLock::new(CancellationToken::new);
+static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 static DESKTOP: Mutex<Option<Gateway>> = Mutex::const_new(None);
 
 async fn desktop() -> tokio::sync::MappedMutexGuard<'static, Gateway> {
     let mut state = DESKTOP.lock().await;
-    if EXITING.load(std::sync::atomic::Ordering::Acquire) {
+    if EXITING.is_cancelled() {
         state.get_or_insert_with(Gateway::default);
     }
     if state.is_none() {
@@ -436,7 +499,9 @@ pub(crate) async fn restore() {
 }
 
 pub(crate) async fn shutdown() {
-    EXITING.store(true, std::sync::atomic::Ordering::Release);
+    EXITING.cancel();
+    // Let cancelled probes drop their process handles and private runtimes.
+    let _probes = PROBES.acquire_many(2).await;
     let mut state = DESKTOP.lock().await;
     if let Some(gateway) = state.as_mut() {
         if let Err(e) = gateway.stop().await {
@@ -447,17 +512,58 @@ pub(crate) async fn shutdown() {
 
 #[tauri::command]
 pub(crate) async fn agy_dispatch(action: String, args: Value) -> Result<Value, String> {
-    let mut state = desktop().await;
-    if EXITING.load(std::sync::atomic::Ordering::Acquire) {
+    if EXITING.is_cancelled() {
         return Err("AGY scheduler is shutting down".into());
+    }
+    // These are desktop-only operations, deliberately absent from MCP.
+    if action == "catalog" {
+        return profiles::catalog();
+    }
+    let mut state = desktop().await;
+    if EXITING.is_cancelled() {
+        return Err("AGY scheduler is shutting down".into());
+    }
+    if action == "checked" {
+        return Err("Unknown AGY task action".into());
+    }
+    if action == "check_instance" {
+        let _probe = PROBES
+            .try_acquire()
+            .map_err(|_| "AGY login checks are busy")?;
+        let id = args["account_id"].as_str().ok_or("Choose an AGY account")?;
+        let target = state.live.as_ref().and_then(|live| {
+            let instance = state
+                .settings
+                .instances
+                .iter()
+                .find(|i| i.account_id == id)?;
+            let key = live.owners.keys.get(&instance.name)?;
+            Some((live.scheduler.clone(), instance.name.clone(), key.clone()))
+        });
+        drop(state);
+        let status = tokio::select! {
+            _=EXITING.cancelled()=>return Err("AGY scheduler is shutting down".into()),
+            status=profiles::check(id,target.as_ref().map(|t|t.2.as_str()))=>status,
+        };
+        drop(_probe);
+        if let Some((scheduler, name, _)) = target {
+            let _ = scheduler
+                .call("checked", json!({"instance":name,"status":status}))
+                .await;
+        }
+        return Ok(json!({"status":status}));
     }
     state.action(&action, args).await
 }
 
 const HELP: &str = "AGY local task scheduler (no API proxy)
   antigravity-tools agy-gateway --root <absolute workspace> [--port 8046] [--concurrency 2]
+      [--instance name=account-id [--project name=/absolute/path] ...]
+  antigravity-tools agy-instances    List eligible managed accounts and isolated login commands
+  antigravity-tools agy-login --account <account-id> [--status|--logout]
   antigravity-tools agy-mcp     Bridge MCP stdio to a running local scheduler
-Use agy login first. Press Ctrl+C to cancel outstanding tasks and stop the gateway.";
+Without --instance use agy login first. Isolated logins require Linux and an unlocked desktop keyring.
+Press Ctrl+C to cancel outstanding tasks and stop the gateway.";
 
 pub(crate) async fn cli(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -471,6 +577,39 @@ pub(crate) async fn cli(args: &[String]) -> Result<(), String> {
         let (port, secret) = db::endpoint()?;
         return mcp::bridge(port, &secret).await;
     }
+    if args[1] == "agy-instances" && args.len() == 2 {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&profiles::catalog()?).map_err(msg)?
+        );
+        return Ok(());
+    }
+    if args[1] == "agy-login" {
+        if !(4..=5).contains(&args.len()) || args[2] != "--account" {
+            return Err(HELP.into());
+        }
+        let action = match args.get(4).map(String::as_str) {
+            None => "login",
+            Some(flag @ ("--status" | "--logout")) => flag,
+            _ => return Err(HELP.into()),
+        };
+        let item = if action == "--logout" {
+            profiles::indexed(&args[3])
+        } else {
+            profiles::account(&args[3], None)
+        }
+        .map_err(State::message)?;
+        #[cfg(target_os = "linux")]
+        return linux::login(&item, action).await;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (item, action);
+            return Err(State::Unsupported.message().into());
+        }
+    }
+    if args[1] != "agy-gateway" {
+        return Err(HELP.into());
+    }
     let mut settings = Settings {
         enabled: true,
         ..Settings::default()
@@ -482,6 +621,26 @@ pub(crate) async fn cli(args: &[String]) -> Result<(), String> {
             "--root" => settings.root = value.clone(),
             "--port" => settings.port = value.parse().map_err(|_| HELP)?,
             "--concurrency" => settings.concurrency = value.parse().map_err(|_| HELP)?,
+            "--instance" => {
+                let (name, id) = value.split_once('=').ok_or(HELP)?;
+                settings.instances.push(Instance {
+                    name: name.to_owned(),
+                    account_id: id.to_owned(),
+                    project: String::new(),
+                });
+            }
+            "--project" => {
+                let (name, path) = value.split_once('=').ok_or(HELP)?;
+                let item = settings
+                    .instances
+                    .iter_mut()
+                    .find(|i| i.name == name && i.project.is_empty())
+                    .ok_or(HELP)?;
+                if path.is_empty() {
+                    return Err(HELP.into());
+                }
+                item.project = path.to_owned();
+            }
             _ => return Err(HELP.into()),
         }
     }
@@ -492,6 +651,14 @@ pub(crate) async fn cli(args: &[String]) -> Result<(), String> {
         gateway.settings.port
     );
     let token = gateway.live.as_ref().expect("started").stop.clone();
+    tokio::select! {
+        _=shutdown_signal()=>{},
+        _=token.cancelled()=>{},
+    }
+    gateway.stop().await
+}
+
+async fn shutdown_signal() {
     #[cfg(unix)]
     let terminate = async {
         if let Ok(mut signal) =
@@ -507,7 +674,5 @@ pub(crate) async fn cli(args: &[String]) -> Result<(), String> {
     tokio::select! {
         _=tokio::signal::ctrl_c()=>{},
         _=terminate=>{},
-        _=token.cancelled()=>{},
     }
-    gateway.stop().await
 }

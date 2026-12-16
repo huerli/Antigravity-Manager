@@ -28,7 +28,10 @@ pub async fn try_handle_cli(args: &[String]) -> Result<bool, String> {
 
     let subcmd = args[1].as_str();
 
-    if matches!(subcmd, "agy-gateway" | "agy-mcp") {
+    if matches!(
+        subcmd,
+        "agy-gateway" | "agy-mcp" | "agy-login" | "agy-instances"
+    ) {
         crate::agy::cli(args).await?;
         return Ok(true);
     }
@@ -146,6 +149,8 @@ fn print_cli_help() {
           current, whoami    Show currently active accounts across clients (IDE / agy CLI)\n  \
           sync [app]         One-click sync proxy URL and API key to Agent tools (dsh, claude, codex, etc.)\n  \
           agy-gateway        Run local AGY tasks only (--root <absolute path>, no API proxy)\n  \
+          agy-instances      List eligible managed accounts for isolated AGY sessions\n  \
+          agy-login          Sign in to an isolated AGY instance (--account <id>)\n  \
           agy-mcp            Connect Codex MCP stdio to the local AGY task scheduler\n  \
           help               Show this help message\n\n\
         Flags:\n  \

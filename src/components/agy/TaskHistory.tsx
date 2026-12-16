@@ -51,7 +51,7 @@ export function TaskList({ jobs, selected, select, clear, busy }: {
                 <button className={secondary} aria-label={t('agy.clear')} title={t('agy.clear')}
                     disabled={busy || jobs.every(pending)} onClick={clear}><Trash2 size={14} /></button>
             </div>
-            <div className="overflow-y-auto flex-1">
+            <div className="overflow-y-auto overscroll-contain flex-1">
                 {!visible.length && <p className={cn(muted, 'text-center py-8')}>{t('agy.empty')}</p>}
                 {visible.map(job => (
                     <button key={job.id} onClick={() => select(job.id)} aria-current={selected === job.id}
@@ -110,6 +110,7 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
             <header className="px-4 py-3 border-b border-gray-100 dark:border-base-200 space-y-1.5">
                 <div className="flex items-center gap-2 flex-wrap">
                     <Status job={job} />
+                    {job.instance && <span className="truncate font-mono text-blue-600 dark:text-blue-400" title={job.instance}>{job.instance}</span>}
                     <span className={muted}>{new Date(job.created_at).toLocaleString()} · {elapsed(job)}</span>
                     {parent && <button className="text-blue-600 dark:text-blue-400" onClick={parent}>{t('agy.parent')}</button>}
                     <div className="ml-auto">
@@ -127,7 +128,7 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
             </header>
             <div className="relative flex-1 min-h-0">
                 <div ref={output} tabIndex={0} aria-label={t('agy.output')}
-                    className="overflow-y-auto h-full p-4 select-text space-y-4 text-sm [overflow-wrap:anywhere]"
+                    className="overflow-y-auto overscroll-contain h-full p-4 select-text space-y-4 text-sm [overflow-wrap:anywhere]"
                     onScroll={e => {
                         const el = e.currentTarget;
                         setPaused(el.scrollHeight - el.scrollTop - el.clientHeight > 28);
@@ -142,6 +143,9 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
                 </button>}
             </div>
             <form className="p-3 border-t border-gray-100 dark:border-base-200" onSubmit={e => { e.preventDefault(); void followUp(); }}>
+                {job.instance && <p className={cn(muted, 'mb-1.5 truncate')} title={job.instance}>
+                    {t('agy.followInstance', { name: job.instance })}
+                </p>}
                 {(error || invalid) && <p className={cn(danger, 'mb-2')} role="alert">{invalid ? t('agy.tooLong') : error}</p>}
                 <div className="flex items-end gap-2">
                     <textarea className={cn(input, 'resize-none max-[480px]:h-24')} disabled={busy || !canContinue} value={task}

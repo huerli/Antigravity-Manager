@@ -3,10 +3,12 @@ use std::env;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().collect();
-    if args
-        .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "agy-gateway" | "agy-mcp"))
-    {
+    if args.get(1).is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "agy-gateway" | "agy-mcp" | "agy-login" | "agy-instances"
+        )
+    }) {
         antigravity_tools_lib::modules::cli_handler::try_handle_cli(&args).await?;
         return Ok(());
     }
@@ -27,6 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             --help                   Show help information\n\n\
             Commands:\n  \
             agy-gateway --root <workspace>, agy-mcp   Run or connect to AGY tasks without proxy\n  \
+            agy-instances, agy-login --account <id>   Inspect or sign in to isolated AGY instances\n  \
             switch, list, current, import, export, sync  (Run 'antigravity-tools help' for CLI command details)\n"
         );
         return Ok(());

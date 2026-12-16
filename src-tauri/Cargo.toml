@@ -90,6 +90,8 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
 gtk = "0.18"
+tempfile = "3.10"
+zeroize = "1.8"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 machine-uid = "0.5.4"

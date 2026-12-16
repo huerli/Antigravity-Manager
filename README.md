@@ -2,16 +2,17 @@
 
 ## Quick start
 
-Install a build of this branch and sign in with the official AGY CLI. In the desktop app open **AGY Tasks**, choose a trusted workspace in settings, and enable scheduling. Submit a task there, or copy the MCP registration command and start a fresh Codex session. You can leave the API proxy off.
+Install a build of this branch and the official AGY CLI. Open **AGY Tasks**, choose a trusted workspace in settings, and enable scheduling after signing in. The API proxy can stay off. An existing Orca or Codex `agy-local` registration works in both modes.
 
-For a standalone scheduler on Linux or macOS, run this in the project directory using the installed binaries.
+- **Isolated accounts on Linux**. Stop scheduling, open the accounts tab in AGY settings and select multiple accounts. Name the instances and run each copied login command in a terminal. Sign in to the matching account with the official CLI and verify each login. Optionally bind project folders, then save and start. Run `antigravity-tools agy-instances` to list login commands. Each instance runs one task at a time. This requires Landlock ABI 3+, D-Bus, GNOME Keyring, secret-tool and an unlocked desktop keyring.
+- **Single CLI**. Leave the instance list empty to use the current official AGY login. On Linux or macOS you can also start a standalone scheduler from a trusted project directory.
 
 ```bash
 agy login --status
 antigravity-tools agy-gateway --root "$PWD" --concurrency 2 --port 8046
 ```
 
-In another terminal, register the local MCP bridge once.
+For first-time setup, register the local MCP bridge in another terminal with the same Codex configuration as Orca. Start a new Codex session after registering.
 
 ```bash
 codex mcp add agy-local -- antigravity-tools agy-mcp

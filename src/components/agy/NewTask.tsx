@@ -4,7 +4,8 @@ import { useTranslation } from 'react-i18next';
 import type { AgyRun } from '../../hooks/useAgyTasks';
 import { Directory, danger, input, muted, primary, secondary, tooLong } from './Controls';
 
-export default function NewTask({ root, ready, busy, run, configure, submitted }: {
+export default function NewTask({ root, instance, ready, busy, run, configure, submitted }: {
+    instance?: string | null;
     root: string;
     ready: boolean;
     busy: boolean;
@@ -29,7 +30,7 @@ export default function NewTask({ root, ready, busy, run, configure, submitted }
         if (disabled) return;
         setError('');
         try {
-            if (await run('agy_submit', { workspace: path, task, model: model.trim() || undefined, timeout_secs: Number(timeout) })) {
+            if (await run('agy_submit', { instance: instance ?? undefined, workspace: path, task, model: model.trim() || undefined, timeout_secs: Number(timeout) })) {
                 setTask('');
                 submitted();
             }
@@ -42,6 +43,7 @@ export default function NewTask({ root, ready, busy, run, configure, submitted }
         <form onSubmit={e => { e.preventDefault(); void submit(); }} className="p-3.5 space-y-2.5">
             <div className="flex justify-between items-center">
                 <h2 className="font-semibold text-sm">{t('agy.new')}</h2>
+                {instance && <span className="max-w-[55%] font-mono truncate text-blue-600 dark:text-blue-400" title={instance}>{instance}</span>}
                 {!root && <button className="text-blue-600 dark:text-blue-400" type="button" onClick={configure}>{t('agy.addRoot')}</button>}
             </div>
             <Directory label={t('agy.workspace')} disabled={busy || !root} value={workspace} onChange={path => setFolder({ root, path })} />

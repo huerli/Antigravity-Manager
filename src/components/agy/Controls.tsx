@@ -3,6 +3,7 @@ import { Copy, FolderOpen } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { useTranslation } from 'react-i18next';
 import { copyToClipboard } from '../../utils/clipboard';
+import type { InstanceStatus } from '../../hooks/useAgyTasks';
 import { cn } from '../../utils/cn';
 
 export const panel = 'bg-white dark:bg-base-100 rounded-lg border border-gray-200 dark:border-base-200';
@@ -14,7 +15,20 @@ export const secondary = cn(button, 'bg-gray-100 dark:bg-base-200 enabled:hover:
 export const danger = 'text-rose-700 dark:text-rose-400 break-words';
 export const tooLong = (task: string) => new TextEncoder().encode(task).length > 32768;
 
-export function Directory({ value, onChange, label, disabled }: {
+export function InstanceState({ status }: { status: InstanceStatus }) {
+    const { t } = useTranslation();
+    return (
+        <span className={cn('inline-flex gap-1.5 items-center text-xs shrink-0', status === 'ready'
+            ? 'text-emerald-700 dark:text-emerald-400' : status === 'unchecked' ? muted :
+                status === 'busy' ? 'text-blue-700 dark:text-blue-400' : danger)}>
+            <span aria-hidden className="rounded-full w-1.5 h-1.5 bg-current" />
+            {t('agy.instanceStatus.' + status)}
+        </span>
+    );
+}
+
+export function Directory({ value, onChange, label, disabled, required = true }: {
+    required?: boolean;
     value: string;
     onChange: (path: string) => void;
     label: string;
@@ -34,7 +48,7 @@ export function Directory({ value, onChange, label, disabled }: {
     return (
         <div>
             <div className="flex gap-1.5">
-                <input className={input} aria-label={label} title={value} placeholder={label} required disabled={disabled}
+                <input className={input} aria-label={label} title={value} placeholder={label} required={required} disabled={disabled}
                     value={value} onChange={e => onChange(e.target.value)} spellCheck={false} />
                 <button type="button" className={secondary} disabled={disabled} title={t('agy.choose')}
                     aria-label={t('agy.choose')} onClick={browse}><FolderOpen size={16} /></button>

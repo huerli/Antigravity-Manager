@@ -160,6 +160,7 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rt",
+ "zeroize",
 ]
 
 [[package]]

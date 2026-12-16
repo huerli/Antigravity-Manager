@@ -3317,17 +3317,21 @@ pub fn load_account_index() -> Result<AccountIndex, String> {
     load_account_index_in_dir(&data_dir)
 }
 
+/// Read only the local summary index. Never recover it from credential files,
+/// switch clients or refresh an account as a side effect of a scheduler probe.
+pub(crate) fn read_index_only() -> Result<AccountIndex, String> {
+    let path = get_data_dir()?.join(ACCOUNTS_INDEX);
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AccountIndex::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    serde_json::from_str(&sanitize_index_content(&raw)).map_err(|_| "Invalid account index".into())
+}
+
 /// 轻量读取账号索引中的账号数（供启动阶段轮询，不触发恢复流程与日志放大）
 pub fn indexed_account_count() -> usize {
-    let Ok(data_dir) = get_data_dir() else {
-        return 0;
-    };
-    let index_path = data_dir.join(ACCOUNTS_INDEX);
-    let Ok(raw) = fs::read(&index_path) else {
-        return 0;
-    };
-    let sanitized = sanitize_index_content(&raw);
-    serde_json::from_str::<AccountIndex>(&sanitized)
+    read_index_only()
         .map(|index| index.accounts.len())
         .unwrap_or(0)
 }

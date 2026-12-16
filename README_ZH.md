@@ -2,16 +2,17 @@
 
 ## 快速开始
 
-使用本分支构建的桌面版和已登录的官方 AGY CLI。打开 **AGY 任务 → 配置**，选择可信工作目录并开启调度，在页面提交分析任务。API 反代可以保持关闭。要接入 Codex，复制页面上的 MCP 命令，执行后再打开新的 Codex 会话。
+安装本分支构建的桌面版和官方 AGY CLI，打开 **AGY 任务 → 配置**。选择可信工作目录，登录后启用调度。已有 Orca 或 Codex 的 `agy-local` 接入可以继续使用，API 反代保持关闭。
 
-也可以从项目目录运行仅调度任务的命令行服务。以下示例用于 Linux 和 macOS，启动前需已安装本分支的程序。
+- **多账号隔离（Linux）**。先停用调度，在配置的账号页选择多账号模式，勾选账号并设置实例别名。逐个复制登录命令到本机终端执行，在官方 CLI 登录对应账号，检查状态后保存并启动。运行 `antigravity-tools agy-instances` 也能列出本机登录命令。每个实例同时运行一项任务，可以绑定项目或提交时指定实例。[环境要求和示例](docs/AGY_DISPATCH.md#多账号隔离)。
+- **单 CLI**。不配置实例时使用当前官方 CLI 登录。以下命令可在 Linux 和 macOS 的可信项目目录中启动独立服务。
 
 ```bash
 agy login --status
 antigravity-tools agy-gateway --root "$PWD" --concurrency 2 --port 8046
 ```
 
-保持上面的终端运行，在另一个终端注册并核对 MCP 服务。
+保持上面的终端运行。首次接入时，在 Orca 使用的 Codex 配置环境中运行以下命令，然后新开一个 Codex 会话。
 
 ```bash
 codex mcp add agy-local -- antigravity-tools agy-mcp

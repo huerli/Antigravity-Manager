@@ -1,5 +1,5 @@
 //! Local-only scheduler state. Never serialize the account store or proxy configuration.
-use super::{Job, Settings, Status};
+use super::{Job, Owners, Settings, Status};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::{fs, path::Path, time::Duration};
@@ -163,6 +163,17 @@ impl Store {
         Ok(())
     }
 
+    // Never expose a new routing table with a previous account's bindings.
+    pub fn configure(&self, settings: &Settings, owners: &Owners) -> Result<(), String> {
+        let tx = self.0.unchecked_transaction().map_err(msg)?;
+        self.put("settings", &json!(settings))?;
+        self.put("instance_keys", &json!(owners.keys))?;
+        if let Some(login) = &owners.login {
+            self.put("login", &json!(login))?;
+        }
+        tx.commit().map_err(msg)
+    }
+
     pub fn save(&mut self, job: &Job, owner: &str) -> Result<(), String> {
         let tx = self.0.transaction().map_err(msg)?;
         let active = job.status.active();
@@ -187,11 +198,11 @@ impl Store {
             // result available to the polling client even when history is full.
             tx.execute(
                 "DELETE FROM jobs WHERE rowid IN (
-                    SELECT rowid FROM jobs WHERE active=0
+                    SELECT rowid FROM jobs WHERE active=0 AND owner=?1
                     ORDER BY json_extract(summary, '$.finished_at') DESC, rowid DESC
                     LIMIT -1 OFFSET 100
                 )",
-                [],
+                [owner],
             )
             .map_err(msg)?;
         }
@@ -210,19 +221,21 @@ impl Store {
         Ok((serde_json::from_str(&payload).map_err(msg)?, owner))
     }
 
-    pub fn list(&self) -> Result<Vec<Job>, String> {
+    pub fn list(&self, owner: Option<&str>) -> Result<Vec<Job>, String> {
         let mut stmt = self
             .0
-            .prepare("SELECT summary FROM jobs ORDER BY rowid DESC")
+            .prepare("SELECT summary FROM jobs WHERE owner=?1 OR (?1 IS NULL AND active=1) ORDER BY rowid DESC")
             .map_err(msg)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(msg)?;
+        let rows = stmt
+            .query_map([owner], |r| r.get::<_, String>(0))
+            .map_err(msg)?;
         rows.map(|row| serde_json::from_str(&row.map_err(msg)?).map_err(msg))
             .collect()
     }
 
     // Called only by the exclusive owner. Never replay a prompt on recovery.
     pub fn recover(&mut self) -> Result<(), String> {
-        for summary in self.list()?.into_iter().filter(|j| j.status.active()) {
+        for summary in self.list(None)? {
             let (mut job, owner) = self.load(&summary.id)?;
             job.finish(
                 Status::Interrupted,
@@ -233,9 +246,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn clear(&self) -> Result<usize, String> {
+    pub fn clear(&self, owner: &str) -> Result<usize, String> {
         self.0
-            .execute("DELETE FROM jobs WHERE active=0", [])
+            .execute("DELETE FROM jobs WHERE active=0 AND owner=?1", [owner])
             .map_err(msg)
     }
 }

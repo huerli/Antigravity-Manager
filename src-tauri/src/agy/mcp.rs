@@ -26,6 +26,23 @@ const MAX_REQUEST: usize = 256 * 1024;
 const MAX_TASK: usize = 32 * 1024;
 const DEFAULT_TIMEOUT: u64 = 600;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+const INSTANCE_PATTERN: &str = "^[a-z][a-z0-9_-]{0,31}$";
+const INSTRUCTIONS: &str =
+    "Schedule text-only analysis in authorized workspaces with the official AGY CLI. \
+    Call agy_workers to inspect instances. An empty list means single-CLI mode. \
+    Isolated accounts run one task each at a time, subject to the global concurrency setting. \
+    agy_submit uses the longest matching project path and rejects conflicting instance names. \
+    If several instances exist and no project matches, specify an instance explicitly. \
+    Quota limits and errors never reroute tasks. agy_continue stays on the original instance. \
+    Use agy_status and agy_result to check progress and read output.";
+
+pub(super) fn valid_instance_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
 
 struct Endpoint {
     host: String,
@@ -167,7 +184,7 @@ async fn dispatch(scheduler: &Arc<Scheduler>, message: Value) -> Response {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "agy-scheduler", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Schedule authorized workspace tasks with the official AGY CLI. Use agy_status and agy_result to check progress and read completed work."
+                "instructions": INSTRUCTIONS
             })
         }
         "ping" => json!({}),
@@ -209,9 +226,13 @@ struct Tool {
 const TOOLS: &[Tool] = &[
     Tool {
         name: "agy_submit",
-        description: "Queue an AGY analysis task in an authorized workspace and get its ID. Ask for a text response. Do not send secrets or request file edits or commands.",
+        description: "Queue text-only analysis in an authorized workspace and get a task ID. \
+            Choose an instance by name or use the longest matching project binding. \
+            Conflicts are rejected. If multiple instances exist without a matching binding, specify one. \
+            The scheduler never switches accounts on errors or quota limits. \
+            Do not send secrets or request file edits or commands.",
         required: &["task", "workspace"],
-        optional: &["model", "timeout_secs"],
+        optional: &["instance", "model", "timeout_secs"],
     },
     Tool {
         name: "agy_status",
@@ -233,13 +254,17 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "agy_continue",
-        description: "Queue a follow-up question in the previous AGY task's workspace and conversation.",
+        description: "Queue a follow-up question using the original AGY instance, workspace and conversation. \
+            The instance cannot be changed.",
         required: &["id", "task"],
         optional: &["timeout_secs"],
     },
     Tool {
         name: "agy_workers",
-        description: "Inspect AGY worker availability before scheduling tasks.",
+        description: "Inspect AGY workers and instances. Each entry in instances has name, status, running, \
+            queued and an optional project path. An empty array means single-CLI mode. \
+            In isolated mode each account runs at most one task at a time. \
+            The global concurrency setting limits total running tasks.",
         required: &[],
         optional: &[],
     },
@@ -256,6 +281,11 @@ impl Tool {
                 "workspace" => {
                     json!({"type":"string", "minLength":1, "description":"Absolute path to the local workspace directory."})
                 }
+                "instance" => json!({
+                    "type": "string", "minLength": 1, "maxLength": 32, "pattern": INSTANCE_PATTERN,
+                    "description": "Exact instance name from agy_workers. Omit in single-CLI mode. \
+                        Must agree with the longest matching project binding."
+                }),
                 "timeout_secs" => {
                     json!({"type":"integer","minimum":10,"maximum":3600,"default":DEFAULT_TIMEOUT})
                 }
@@ -297,6 +327,9 @@ impl Tool {
             }
             if key == "workspace" && !Path::new(text).is_absolute() {
                 return Err("workspace must be an absolute path".into());
+            }
+            if key == "instance" && !valid_instance_name(text) {
+                return Err(format!("instance must match {INSTANCE_PATTERN}"));
             }
         }
         if self.optional.contains(&"timeout_secs") {
