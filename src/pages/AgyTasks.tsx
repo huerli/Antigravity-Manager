@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Activity, RefreshCw, Settings2, Terminal } from 'lucide-react';
+import { Activity, Play, RefreshCw, Settings2, Square, Terminal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ModalDialog from '../components/common/ModalDialog';
-import { CopyButton, InstanceState, input, danger, muted, panel, primary, secondary } from '../components/agy/Controls';
+import { CopyButton, InstanceState, input, danger, dangerButton, muted, panel, primary, secondary } from '../components/agy/Controls';
 import NewTask from '../components/agy/NewTask';
 import SettingsDrawer from '../components/agy/SettingsDrawer';
 import { TaskDetails, TaskList } from '../components/agy/TaskHistory';
@@ -68,42 +68,67 @@ export function Component() {
     return (
         <div className="h-full overflow-y-auto text-gray-900 dark:text-base-content text-xs">
             <div className="flex flex-col h-full min-h-[430px] max-w-7xl mx-auto gap-3 px-3 sm:px-5 pt-2 pb-4">
-                <header className="flex items-center flex-wrap gap-x-3 gap-y-1.5">
-                    <label className="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" role="switch" checked={enabled} disabled={busy}
-                            onChange={() => enabled ? setConfirm({ action: 'stop' }) : configure()}
-                            className="toggle toggle-sm toggle-primary" />
-                        <span className="text-base font-semibold">{t('agy.title')}</span>
-                    </label>
-                    {current ? (
-                        <div className="flex items-center gap-2 min-w-0 max-w-full">
-                            <select className={cn(input, 'max-w-[180px] py-1 text-xs font-mono')} value={instance ?? ''}
-                                title={instance ?? ''} aria-label={t('agy.instance')} disabled={busy}
-                                onChange={e => { setFailure(''); switchInstance(e.target.value); }}>
-                                {settings.instances.map(item => <option value={item.name} key={item.name}>{item.name}</option>)}
-                            </select>
-                            <InstanceState status={status} />
-                            <span className={cn(muted, 'hidden min-[1024px]:inline whitespace-nowrap')}>
-                                {t('agy.instanceLoad', { running: worker?.running ?? 0, queued: worker?.queued ?? 0 })}
-                            </span>
-                        </div>
-                    ) : <span title={data.cli ?? ''} className={cn('px-2.5 py-1 rounded-full', signed_in === true
-                        ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300'
-                        : 'bg-gray-100 dark:bg-base-200')}>
-                        CLI · {t(signed_in == null ? 'agy.unchecked' : signed_in ? 'agy.signedIn' : 'agy.signedOut')}
-                    </span>}
-                    <div className="ml-auto flex items-center gap-2">
-                        <span className={cn(muted, 'hidden min-[860px]:flex items-center gap-1.5 tabular-nums')} title={t(current ? 'agy.globalLimit' : 'agy.rss')}>
-                            <Activity size={15} />{load}
+                <header className={cn(panel, 'flex items-center justify-between flex-wrap gap-x-3 gap-y-2 px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]')}>
+                    <div className="flex items-center flex-wrap gap-x-2.5 gap-y-1.5 min-w-0">
+                        <h1 className="text-[15px] font-semibold tracking-tight text-gray-900 dark:text-base-content">{t('agy.title')}</h1>
+                        <span className={cn(
+                            'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border shrink-0',
+                            running
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-800/60'
+                                : enabled
+                                    ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800/60'
+                                    : 'bg-gray-100 text-gray-600 border-gray-200 dark:bg-base-200 dark:text-gray-400 dark:border-base-300'
+                        )}>
+                            <span aria-hidden className={cn(
+                                'w-1.5 h-1.5 rounded-full',
+                                running ? 'bg-emerald-500' : enabled ? 'bg-amber-500' : 'bg-gray-400'
+                            )} />
+                            {t(running ? 'agy.stateRunning' : enabled ? 'agy.stateOffline' : 'agy.stateStopped')}
+                            {running && <span className="font-mono text-[11px] opacity-80">:{settings.port}</span>}
+                        </span>
+                        <span aria-hidden className="hidden sm:inline-block h-4 w-px bg-gray-200 dark:bg-base-300" />
+                        {current ? (
+                            <div className="flex items-center gap-2 min-w-0 max-w-full">
+                                <select className={cn(input, 'max-w-[180px] py-1 text-xs font-mono')} value={instance ?? ''}
+                                    title={instance ?? ''} aria-label={t('agy.instance')} disabled={busy}
+                                    onChange={e => { setFailure(''); switchInstance(e.target.value); }}>
+                                    {settings.instances.map(item => <option value={item.name} key={item.name}>{item.name}</option>)}
+                                </select>
+                                <InstanceState status={status} />
+                                <span className={cn(muted, 'hidden min-[1024px]:inline whitespace-nowrap')}>
+                                    {t('agy.instanceLoad', { running: worker?.running ?? 0, queued: worker?.queued ?? 0 })}
+                                </span>
+                            </div>
+                        ) : <span title={data.cli ?? ''} className={cn(
+                            'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs border shrink-0',
+                            signed_in === true
+                                ? 'bg-emerald-50/70 text-emerald-700 border-emerald-200/80 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-800/50'
+                                : signed_in === false
+                                    ? 'bg-rose-50/70 text-rose-700 border-rose-200/80 dark:bg-rose-950/30 dark:text-rose-300 dark:border-rose-800/50'
+                                    : 'bg-gray-50 text-gray-600 border-gray-200/80 dark:bg-base-200 dark:text-gray-400 dark:border-base-300'
+                        )}>
+                            <span className="font-medium">{t('agy.single')}</span>
+                            <span aria-hidden className="opacity-40">/</span>
+                            <span>{t(signed_in == null ? 'agy.unchecked' : signed_in ? 'agy.signedIn' : 'agy.signedOut')}</span>
+                        </span>}
+                    </div>
+                    <div className="flex items-center gap-2 ml-auto shrink-0">
+                        <span className={cn(muted, 'hidden min-[860px]:flex items-center gap-1.5 tabular-nums pr-1')} title={t(current ? 'agy.globalLimit' : 'agy.rss')}>
+                            <Activity size={14} />{load}
                         </span>
                         <details className="relative min-[860px]:hidden">
-                            <summary className={cn(secondary, 'cursor-pointer list-none')} aria-label={t(current ? 'agy.globalLimit' : 'agy.rss')}><Activity size={16} /></summary>
+                            <summary className={cn(secondary, 'cursor-pointer list-none')} aria-label={t(current ? 'agy.globalLimit' : 'agy.rss')}><Activity size={15} /></summary>
                             <p className={cn(panel, 'absolute right-0 top-full mt-1 z-10 p-3 shadow-lg w-44')}>{load}</p>
                         </details>
-                        <button className={secondary} disabled={busy} onClick={() => { setFailure(''); refresh(); }}
-                            title={t('common.refresh')} aria-label={t('common.refresh')}><RefreshCw size={15} /></button>
-                        <button className={secondary} disabled={busy} onClick={configure}>
-                            <Settings2 size={15} />{t('agy.settings')}
+                        <button type="button" className={secondary} disabled={busy} onClick={() => { setFailure(''); refresh(); }}
+                            title={t('common.refresh')} aria-label={t('common.refresh')}><RefreshCw size={14} /></button>
+                        <button type="button" className={secondary} disabled={busy} onClick={configure}>
+                            <Settings2 size={14} />{t('agy.settings')}
+                        </button>
+                        <button type="button" className={enabled ? dangerButton : primary} disabled={busy}
+                            onClick={() => enabled ? setConfirm({ action: 'stop' }) : configure()}>
+                            {enabled ? <Square size={12} className="fill-current" /> : <Play size={12} className="fill-current" />}
+                            {t(enabled ? 'agy.stop' : 'agy.startScheduler')}
                         </button>
                     </div>
                 </header>

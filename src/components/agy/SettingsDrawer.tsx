@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Square, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { loadCatalog, type AgyCatalog, type AgyRun, type AgySnapshot } from '../../hooks/useAgyTasks';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { cn } from '../../utils/cn';
-import { CopyButton, Directory, button, danger, input, muted, primary, secondary } from './Controls';
+import { CopyButton, Directory, button, danger, dangerButton, dangerSolid, input, muted, primary, secondary } from './Controls';
 import InstanceAccounts, { instanceIssue } from './InstanceAccounts';
 
 const tabs = ['general', 'accounts', 'mcp'] as const;
@@ -31,6 +31,7 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
     const [catalog, setCatalog] = useState<AgyCatalog>();
     const [catalogError, setCatalogError] = useState('');
     const [attempt, setAttempt] = useState(0);
+    const [confirmStop, setConfirmStop] = useState(false);
     const locked = data.settings.enabled || data.running;
     const invalidPort = !Number.isInteger(Number(port)) || Number(port) < 1024 || Number(port) > 65535 || Number(port) === 8045;
     const issue = isolated && !catalogError ? instanceIssue(items, catalog) : undefined;
@@ -48,6 +49,21 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
             .catch(err => { if (!stale) setCatalogError(String(err)); });
         return () => { stale = true; };
     }, [attempt]);
+
+    useEffect(() => {
+        if (!locked) setConfirmStop(false);
+    }, [locked]);
+
+    async function stopScheduler() {
+        if (accountBusy || busy || !locked) return;
+        setError('');
+        try {
+            await run('configure', { ...data.settings, enabled: false });
+            setConfirmStop(false);
+        } catch (err) {
+            setError(String(err));
+        }
+    }
 
     async function enable() {
         if (accountBusy || busy || locked) return;
@@ -139,7 +155,22 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
                 </section>}
                 <footer className="border-t border-gray-200 dark:border-base-300 px-4 py-3 text-xs space-y-2">
                     {error && <p role="alert" className={cn(danger, 'max-h-20 overflow-auto')}>{error}</p>}
-                    {locked ? <p className={muted}>{t('agy.stopFirst')}</p> :
+                    {locked ? (confirmStop ? (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/30 px-3 py-2">
+                            <p className="text-rose-800 dark:text-rose-200 min-w-0 flex-1">{t('agy.stopConfirm')}</p>
+                            <div className="flex items-center gap-2 shrink-0">
+                                <button type="button" className={secondary} disabled={busy} onClick={() => setConfirmStop(false)}>{t('common.cancel')}</button>
+                                <button type="button" className={dangerSolid} disabled={busy || accountBusy} onClick={stopScheduler}>{t('agy.confirmStop')}</button>
+                            </div>
+                        </div>
+                    ) : (
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                            <p className={cn(muted, 'min-w-0 flex-1')}>{t('agy.stopFirst')}</p>
+                            <button type="button" className={cn(dangerButton, 'shrink-0')} disabled={busy || accountBusy} onClick={() => setConfirmStop(true)}>
+                                <Square size={12} className="fill-current" />{t('agy.stop')}
+                            </button>
+                        </div>
+                    )) :
                         <div className="flex items-center justify-between gap-3">
                             <p className={muted} aria-live="polite">{issue ? t(issue) : invalidPort ? t('agy.reserved') :
                                 !root.trim() ? t('agy.setRoot') : t(isolated ? 'agy.multi' : 'agy.single')}</p>
