@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { pending, type AgyJob, type AgyRun } from '../../hooks/useAgyTasks';
 import { cn } from '../../utils/cn';
 import { CopyButton, danger, input, muted, primary, secondary, tooLong } from './Controls';
+import TaskMarkdown from './TaskMarkdown';
 
 const colors = {
     queued: 'text-amber-700 dark:text-amber-400',
@@ -134,7 +135,7 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
                         setPaused(el.scrollHeight - el.scrollTop - el.clientHeight > 28);
                     }}>
                     <p className="whitespace-pre-wrap border-l-2 border-blue-400 pl-3 text-gray-700 dark:text-gray-300">{job.task}</p>
-                    <pre className="font-mono text-[13px] leading-relaxed whitespace-pre-wrap">{job.text}</pre>
+                    <TaskMarkdown text={job.text} />
                     {job.error && <p className={danger}>{job.error}</p>}
                     {pending(job) && <p className={muted}>{t('agy.status.' + job.status)}…</p>}
                 </div>
