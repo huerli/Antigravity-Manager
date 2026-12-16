@@ -1,7 +1,9 @@
 import { LayoutDashboard, Users, KeySquare, Network, Activity, BarChart3, Settings, Lock, KeyRound, Terminal } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useConfigStore } from '../../stores/useConfigStore';
-import { isTauri, isLinux } from '../../utils/env';
+import { cn } from '../../utils/cn';
+import { isTauri, isLinux, isMac } from '../../utils/env';
 import { NavLogo } from './NavLogo';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
@@ -15,7 +17,10 @@ import type { NavItem } from './constants';
  */
 function Navbar() {
     const { t } = useTranslation();
+    const { pathname } = useLocation();
     const { config, updateLanguage, updateTheme } = useConfigStore();
+    const macOverlay = isTauri() && isMac();
+    const fluidWidth = pathname === '/agy';
 
     // 创建导航项(包含翻译后的标签)
     const navItems: NavItem[] = [
@@ -85,20 +90,26 @@ function Navbar() {
     return (
         <header
             style={{ position: 'sticky', top: 0, zIndex: 50 }}
-            className="pt-9 transition-all duration-200 bg-[#FAFBFC] dark:bg-base-300"
+            className={cn(
+                macOverlay ? 'pt-9' : 'pt-1',
+                'transition-all duration-200 bg-[#FAFBFC] dark:bg-base-300'
+            )}
         >
             {/* 窗口拖拽区域 - Tauri 专用 */}
             {isTauri() && (
                 <div
-                    className="absolute top-9 left-0 right-0 h-16"
+                    className={cn('absolute left-0 right-0 h-14', macOverlay ? 'top-9' : 'top-1')}
                     style={{ zIndex: 5, backgroundColor: 'rgba(0,0,0,0.001)' }}
                     data-tauri-drag-region
                 />
             )}
 
-            <div className="max-w-7xl mx-auto px-8 relative" style={{ zIndex: 10 }}>
+            <div
+                className={cn('relative', fluidWidth ? 'w-full px-3 sm:px-5' : 'max-w-7xl mx-auto px-8')}
+                style={{ zIndex: 10 }}
+            >
                 {/* Flexbox 布局 - 子组件自己处理响应式 */}
-                <div className="flex items-center h-16 gap-4">
+                <div className="flex items-center h-14 gap-4">
                     {/* Logo - 使用父容器宽度做响应式 */}
                     <div className="@container/logo basis-[200px] shrink min-w-0">
                         <NavLogo />

@@ -40,14 +40,14 @@ export default function NewTask({ root, instance, ready, busy, run, configure, s
     }
 
     return (
-        <form onSubmit={e => { e.preventDefault(); void submit(); }} className="p-3.5 space-y-2.5">
+        <form onSubmit={e => { e.preventDefault(); void submit(); }} className="p-3 space-y-2">
             <div className="flex justify-between items-center">
                 <h2 className="font-semibold text-sm">{t('agy.new')}</h2>
                 {instance && <span className="max-w-[55%] font-mono truncate text-blue-600 dark:text-blue-400" title={instance}>{instance}</span>}
                 {!root && <button className="text-blue-600 dark:text-blue-400" type="button" onClick={configure}>{t('agy.addRoot')}</button>}
             </div>
             <Directory label={t('agy.workspace')} disabled={busy || !root} value={workspace} onChange={path => setFolder({ root, path })} />
-            <textarea className={input + ' block resize-none h-24'} aria-label={t('agy.prompt')} placeholder={t('agy.example')}
+            <textarea className={input + ' block resize-none h-24 xl:h-28'} aria-label={t('agy.prompt')} placeholder={t('agy.example')}
                 onChange={e => setTask(e.target.value)} value={task} disabled={busy} required
                 onKeyDown={e => {
                     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing && !disabled) {

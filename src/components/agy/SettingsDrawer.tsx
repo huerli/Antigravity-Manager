@@ -4,8 +4,9 @@ import { useTranslation } from 'react-i18next';
 import { loadCatalog, type AgyCatalog, type AgyRun, type AgySnapshot } from '../../hooks/useAgyTasks';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { cn } from '../../utils/cn';
-import { CopyButton, Directory, button, danger, dangerButton, dangerSolid, input, muted, primary, secondary } from './Controls';
+import { Directory, button, danger, dangerButton, dangerSolid, input, muted, primary, secondary } from './Controls';
 import InstanceAccounts, { instanceIssue } from './InstanceAccounts';
+import { HighlightedCodeBlock } from './TaskMarkdown';
 
 const tabs = ['general', 'accounts', 'mcp'] as const;
 
@@ -146,11 +147,10 @@ export default function SettingsDrawer({ data, busy, run, close, instance, refre
                                 <p className={muted}>{t('agy.routing')}</p>
                             </div>}
                 </section>
-                {tab === 'mcp' && <section className="p-4 overflow-y-auto flex-1 space-y-3">
+                {tab === 'mcp' && <section className="p-4 overflow-y-auto flex-1 flex flex-col gap-3">
                     <h3 className="font-semibold">{t('agy.connect')}</h3>
                     <p className={muted}>{t('agy.instructions')}</p>
-                    <pre className="select-text rounded-md whitespace-pre-wrap break-all text-xs p-3 bg-gray-100 dark:bg-base-200">{data.command}</pre>
-                    <CopyButton value={data.command} label={t('agy.copyCommand')} />
+                    <HighlightedCodeBlock code={data.command} language="bash" copyLabel={t('agy.copyCommand')} wrap />
                     {isolated && <p>{t('agy.routing')}</p>}
                 </section>}
                 <footer className="border-t border-gray-200 dark:border-base-300 px-4 py-3 text-xs space-y-2">

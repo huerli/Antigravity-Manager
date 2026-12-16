@@ -67,8 +67,8 @@ export function Component() {
 
     return (
         <div className="h-full overflow-y-auto text-gray-900 dark:text-base-content text-xs">
-            <div className="flex flex-col h-full min-h-[430px] max-w-7xl mx-auto gap-3 px-3 sm:px-5 pt-2 pb-4">
-                <header className={cn(panel, 'flex items-center justify-between flex-wrap gap-x-3 gap-y-2 px-3.5 py-2.5 shadow-[0_1px_2px_rgba(15,23,42,0.04)]')}>
+            <div className="flex flex-col h-full min-h-[430px] w-full gap-2.5 px-3 sm:px-5 pt-1 pb-2.5">
+                <header className={cn(panel, 'flex items-center justify-between flex-wrap gap-x-3 gap-y-2 px-3.5 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]')}>
                     <div className="flex items-center flex-wrap gap-x-2.5 gap-y-1.5 min-w-0">
                         <h1 className="text-[15px] font-semibold tracking-tight text-gray-900 dark:text-base-content">{t('agy.title')}</h1>
                         <span className={cn(
@@ -141,8 +141,8 @@ export function Component() {
                     {tabs.map(key => <button key={key} className={tab === key ? primary : secondary} aria-pressed={tab === key}
                         onClick={() => setTab(key)}>{t('agy.' + key)}</button>)}
                 </div>
-                <div className="flex-1 grid gap-3 min-h-0 min-[860px]:grid-cols-[330px_minmax(0,1fr)] grid-rows-1">
-                    <div className={cn('flex flex-col min-w-0 min-h-0 gap-3', tab === 'output' && 'max-[859px]:hidden')}>
+                <div className="flex-1 grid gap-2.5 min-h-0 min-[860px]:grid-cols-[clamp(320px,25vw,480px)_minmax(0,1fr)] grid-rows-1">
+                    <div className={cn('flex flex-col min-w-0 min-h-0 gap-2.5', tab === 'output' && 'max-[859px]:hidden')}>
                         <div className={cn(panel, 'overflow-auto min-[860px]:max-h-[75%] shrink-0 max-h-full', tab !== 'new' && 'max-[859px]:hidden')}>
                             <NewTask key={current?.account_id} instance={instance} root={current?.project || settings.root} ready={ready} busy={busy} run={run}
                                 submitted={() => setTab('output')} configure={configure} />
@@ -168,7 +168,7 @@ export function Component() {
                             </div>}
                     </section>
                 </div>
-                <p className={cn(muted, 'max-h-12 overflow-auto shrink-0')}>{t('agy.storage')}</p>
+                <p className={cn(muted, 'text-[11px] leading-4 max-h-10 overflow-auto shrink-0')}>{t('agy.storage')}</p>
             </div>
             {drawer && <SettingsDrawer data={data} instance={instance} refresh={refresh} busy={busy} run={run} close={() => setDrawer(false)} />}
             {confirm && <ModalDialog isOpen title={t('agy.' + confirm.action)} confirmText={t('agy.' + confirm.action)}

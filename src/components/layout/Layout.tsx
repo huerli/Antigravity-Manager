@@ -10,7 +10,7 @@ import { PedalNoticeModal } from '../pedal/PedalNoticeModal';
 import { PedalBanner } from '../pedal/PedalBanner';
 import MiniView from './MiniView';
 import { useEffect, useRef } from 'react';
-import { isTauri } from '../../utils/env';
+import { isMac, isTauri } from '../../utils/env';
 import { ensureFullViewState } from '../../utils/windowManager';
 import { getAccountTier } from '../../types/account';
 import { getGroupQuotaSummaries } from '../../utils/quotaDisplay';
@@ -83,21 +83,23 @@ function Layout() {
 
     return (
         <div className="h-screen flex flex-col bg-[#FAFBFC] dark:bg-base-300">
-            {/* 全局窗口拖拽区域 - 使用 JS 手动触发拖拽，解决 HTML 属性失效问题 */}
-            <div
-                className="fixed top-0 left-0 right-0 h-9"
-                style={{
-                    zIndex: 9999,
-                    backgroundColor: 'rgba(0,0,0,0.001)',
-                    cursor: 'default',
-                    userSelect: 'none',
-                    WebkitUserSelect: 'none'
-                }}
-                data-tauri-drag-region
-                onMouseDown={() => {
-                    getCurrentWindow().startDragging();
-                }}
-            />
+            {/* 全局窗口拖拽区域 - 仅 macOS Overlay 标题栏预留顶部 36px 拖拽条 */}
+            {isTauri() && isMac() && (
+                <div
+                    className="fixed top-0 left-0 right-0 h-9"
+                    style={{
+                        zIndex: 9999,
+                        backgroundColor: 'rgba(0,0,0,0.001)',
+                        cursor: 'default',
+                        userSelect: 'none',
+                        WebkitUserSelect: 'none'
+                    }}
+                    data-tauri-drag-region
+                    onMouseDown={() => {
+                        getCurrentWindow().startDragging();
+                    }}
+                />
+            )}
             <BackgroundTaskRunner />
             <ToastContainer />
             <PedalNoticeModal />

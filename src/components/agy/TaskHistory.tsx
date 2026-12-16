@@ -108,7 +108,7 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
 
     return (
         <>
-            <header className="px-4 py-3 border-b border-gray-100 dark:border-base-200 space-y-1.5">
+            <header className="px-4 py-2.5 border-b border-gray-100 dark:border-base-200 space-y-1">
                 <div className="flex items-center gap-2 flex-wrap">
                     <Status job={job} />
                     {job.instance && <span className="truncate font-mono text-blue-600 dark:text-blue-400" title={job.instance}>{job.instance}</span>}
@@ -120,21 +120,24 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
                         </button> : <CopyButton label={t('agy.copyResult')} value={job.text} />}
                     </div>
                 </div>
-                <p className="truncate select-text" title={job.workspace}>{job.workspace}</p>
-                <p className={cn(muted, 'break-all select-text')}>
-                    {job.model || t('agy.defaultModel')} · {job.timeout_secs}s
-                    {job.pid != null && ' · PID ' + job.pid}
-                    {job.rss_bytes != null && ' · RSS ' + Math.round(job.rss_bytes / 1048576) + ' MiB'}
-                </p>
+                <div className={cn(muted, 'flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] select-text')}>
+                    <span className="truncate max-w-full font-mono text-gray-600 dark:text-gray-300" title={job.workspace}>{job.workspace}</span>
+                    <span aria-hidden className="opacity-40">·</span>
+                    <span className="break-all">
+                        {job.model || t('agy.defaultModel')} · {job.timeout_secs}s
+                        {job.pid != null && ' · PID ' + job.pid}
+                        {job.rss_bytes != null && ' · RSS ' + Math.round(job.rss_bytes / 1048576) + ' MiB'}
+                    </span>
+                </div>
             </header>
             <div className="relative flex-1 min-h-0">
                 <div ref={output} tabIndex={0} aria-label={t('agy.output')}
-                    className="overflow-y-auto overscroll-contain h-full p-4 select-text space-y-4 text-sm [overflow-wrap:anywhere]"
+                    className="overflow-y-auto overscroll-contain h-full px-5 py-4 select-text space-y-4 text-sm [overflow-wrap:anywhere]"
                     onScroll={e => {
                         const el = e.currentTarget;
                         setPaused(el.scrollHeight - el.scrollTop - el.clientHeight > 28);
                     }}>
-                    <p className="whitespace-pre-wrap border-l-2 border-blue-400 pl-3 text-gray-700 dark:text-gray-300">{job.task}</p>
+                    <p className="whitespace-pre-wrap rounded-lg bg-slate-50 dark:bg-base-200/70 border border-slate-200/80 dark:border-base-300/80 border-l-[3px] border-l-blue-500 px-3.5 py-2.5 text-gray-700 dark:text-gray-200">{job.task}</p>
                     <TaskMarkdown text={job.text} />
                     {job.error && <p className={danger}>{job.error}</p>}
                     {pending(job) && <p className={muted}>{t('agy.status.' + job.status)}…</p>}
@@ -143,13 +146,13 @@ export function TaskDetails({ job, busy, ready, run, cancel, parent, visible }: 
                     <ArrowDown size={14} />{t('agy.bottom')}
                 </button>}
             </div>
-            <form className="p-3 border-t border-gray-100 dark:border-base-200" onSubmit={e => { e.preventDefault(); void followUp(); }}>
-                {job.instance && <p className={cn(muted, 'mb-1.5 truncate')} title={job.instance}>
+            <form className="px-4 py-2.5 border-t border-gray-100 dark:border-base-200" onSubmit={e => { e.preventDefault(); void followUp(); }}>
+                {job.instance && <p className={cn(muted, 'mb-1 truncate text-[11px]')} title={job.instance}>
                     {t('agy.followInstance', { name: job.instance })}
                 </p>}
                 {(error || invalid) && <p className={cn(danger, 'mb-2')} role="alert">{invalid ? t('agy.tooLong') : error}</p>}
                 <div className="flex items-end gap-2">
-                    <textarea className={cn(input, 'resize-none max-[480px]:h-24')} disabled={busy || !canContinue} value={task}
+                    <textarea rows={2} className={cn(input, 'resize-none max-[480px]:h-24')} disabled={busy || !canContinue} value={task}
                         onChange={e => setTask(e.target.value)} aria-label={t('agy.continue')}
                         placeholder={t(canContinue ? 'agy.followUp' : 'agy.needSession')} />
                     <button className={cn(primary, 'shrink-0')} disabled={busy || !canContinue || !task.trim() || invalid}>
