@@ -9,13 +9,6 @@ interface NavMenuProps {
 
 /**
  * 导航菜单组件 - 独立处理响应式
- * 
- * 响应式策略:
- * - ≥ 768px (md): 文字胶囊
- * - 640px - 768px: 图标胶囊 (Logo 显示文字)
- * - 480px - 640px: 图标胶囊 (Logo 隐藏文字)
- * - 375px - 480px: 图标+文字下拉
- * - < 375px: 图标下拉
  */
 export function NavMenu({ navItems }: NavMenuProps) {
     const location = useLocation();
@@ -26,8 +19,8 @@ export function NavMenu({ navItems }: NavMenuProps) {
 
     return (
         <>
-            {/* 文字胶囊 (≥ 1120px) */}
-            <nav aria-label="Primary" className="max-[1119px]:hidden flex items-center gap-1 bg-gray-100 dark:bg-base-200 rounded-full p-1">
+            {/* 文字胶囊 (≥ 1248px) */}
+            <nav aria-label="Primary" className="max-[1247px]:hidden flex max-w-[min(960px,calc(100vw-320px))] items-center gap-0.5 bg-gray-100 dark:bg-base-200 rounded-full p-1">
                 {visibleNavItems.map((item) => {
                     const active = isActive(location.pathname, item.path);
 
@@ -38,10 +31,10 @@ export function NavMenu({ navItems }: NavMenuProps) {
                             draggable="false"
                             aria-current={active ? 'page' : undefined}
                             className={`
-                                px-4 xl:px-6
+                                min-w-0 px-2
                                 py-2 
                                 rounded-full 
-                                text-sm 
+                                text-[13px] leading-5
                                 font-medium 
                                 transition-all 
                                 whitespace-nowrap
@@ -55,14 +48,14 @@ export function NavMenu({ navItems }: NavMenuProps) {
                                 }
                             `}
                         >
-                            <span>{item.label}</span>
+                            <span className="truncate" title={item.label}>{item.label}</span>
                         </Link>
                     );
                 })}
             </nav>
 
-            {/* 图标胶囊 (480px - 1120px) */}
-            <nav aria-label="Primary icon navigation" className="max-[479px]:hidden min-[1120px]:hidden flex items-center gap-1 bg-gray-100 dark:bg-base-200 rounded-full p-1">
+            {/* 图标胶囊 (700px - 1248px) */}
+            <nav aria-label="Primary icon navigation" className="max-[699px]:hidden min-[1248px]:hidden flex items-center gap-0.5 bg-gray-100 dark:bg-base-200 rounded-full p-1">
                 {visibleNavItems.map((item) => {
                     const active = isActive(location.pathname, item.path);
                     return (
@@ -90,8 +83,8 @@ export function NavMenu({ navItems }: NavMenuProps) {
                 })}
             </nav>
 
-            {/* 图标+文字下拉 (375px - 480px) */}
-            <div className="max-[374px]:hidden min-[480px]:hidden block">
+            {/* 图标+文字下拉 (375px - 700px) */}
+            <div className="max-[374px]:hidden min-[700px]:hidden block">
                 <NavigationDropdown
                     navItems={visibleNavItems}
                     isActive={(path) => isActive(location.pathname, path)}

@@ -2823,8 +2823,17 @@ fn is_default_data_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("创建目标数据目录失败: {}", e))?;
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dst)
+        .map_err(|e| format!("创建目标数据目录失败: {}", e))?;
     for entry in fs::read_dir(src).map_err(|e| format!("读取原数据目录失败: {}", e))? {
         let entry = entry.map_err(|e| format!("读取数据目录项失败: {}", e))?;
         let from = entry.path();
@@ -2948,6 +2957,8 @@ pub fn migrate_data_dir(new_dir: PathBuf) -> Result<PathBuf, String> {
         return Err("不能把数据目录迁移到自身内部".to_string());
     }
 
+    // The running scheduler owns both an SQLite connection and the local MCP endpoint.
+    let _agy_lock = crate::agy::migration_guard(&old_dir)?;
     if new_dir.exists() {
         if new_dir.is_file() {
             return Err("目标路径已存在且不是目录".to_string());

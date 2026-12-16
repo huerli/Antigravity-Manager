@@ -28,6 +28,11 @@ pub async fn try_handle_cli(args: &[String]) -> Result<bool, String> {
 
     let subcmd = args[1].as_str();
 
+    if matches!(subcmd, "agy-gateway" | "agy-mcp") {
+        crate::agy::cli(args).await?;
+        return Ok(true);
+    }
+
     if subcmd == "--help" {
         print_cli_help();
         return Ok(true);
@@ -140,6 +145,8 @@ fn print_cli_help() {
           list, ls           List all accounts with active status and quota\n  \
           current, whoami    Show currently active accounts across clients (IDE / agy CLI)\n  \
           sync [app]         One-click sync proxy URL and API key to Agent tools (dsh, claude, codex, etc.)\n  \
+          agy-gateway        Run local AGY tasks only (--root <absolute path>, no API proxy)\n  \
+          agy-mcp            Connect Codex MCP stdio to the local AGY task scheduler\n  \
           help               Show this help message\n\n\
         Flags:\n  \
           --headless         Run as a background headless proxy daemon (no GUI / Wayland display required)\n  \
@@ -225,6 +232,25 @@ impl AgyExecutableSource {
 struct AgyExecutable {
     path: PathBuf,
     source: AgyExecutableSource,
+}
+
+/// Never use the API proxy's generated shell wrapper as an ACP worker.
+pub(crate) fn official_agy_path() -> Result<PathBuf, String> {
+    let exe = resolve_agy_executable()?
+        .path
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if is_script_file(&exe) {
+        return Err("Choose the native AGY binary instead of a wrapper".into());
+    }
+    #[cfg(windows)]
+    if !exe
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Choose the native AGY executable".into());
+    }
+    Ok(exe)
 }
 
 fn resolve_agy_executable() -> Result<AgyExecutable, String> {

@@ -1218,22 +1218,6 @@ pub async fn set_data_dir(
     Ok(modules::account::format_data_dir_path(&new_path))
 }
 
-/// 递归复制目录内容
-fn copy_dir_all_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        let dst_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_all_recursive(&entry.path(), &dst_path)?;
-        } else {
-            std::fs::copy(entry.path(), dst_path)?;
-        }
-    }
-    Ok(())
-}
-
 /// 迁移全量数据目录到新路径
 #[tauri::command]
 pub async fn migrate_data_dir(new_path: String, clean_source: bool) -> Result<(), String> {
@@ -1265,8 +1249,11 @@ pub async fn migrate_data_dir(new_path: String, clean_source: bool) -> Result<()
     // 确保目标目录存在
     std::fs::create_dir_all(&target_dir).map_err(|e| format!("创建目标目录失败: {}", e))?;
 
-    // 执行递归全量复制
-    copy_dir_all_recursive(&source_dir, &target_dir)
+    let _agy_lock = crate::agy::migration_guard(&source_dir)?;
+    if target_dir.join("agy-dispatch").exists() {
+        return Err("目标目录已有 AGY 调度数据，请选择空目录".into());
+    }
+    modules::account::copy_dir_recursive(&source_dir, &target_dir)
         .map_err(|e| format!("复制数据到新目录失败: {}", e))?;
 
     // 写入持久化自举指针文件
@@ -2014,6 +2001,7 @@ pub async fn exit_app(app: tauri::AppHandle) -> Result<(), String> {
     use tauri::Manager;
     tauri::async_runtime::spawn(async move {
         tracing::info!("[Command] 退出应用触发，开始全面清理服务与端口...");
+        crate::agy::shutdown().await;
 
         let state = app.state::<crate::commands::proxy::ProxyServiceState>();
         let cf_state = app.state::<crate::commands::cloudflared::CloudflaredState>();

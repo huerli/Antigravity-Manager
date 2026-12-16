@@ -1,4 +1,25 @@
 # Antigravity Tools 🚀
+
+## Quick start
+
+Install a build of this branch and sign in with the official AGY CLI. In the desktop app open **AGY Tasks**, choose a trusted workspace in settings, and enable scheduling. Submit a task there, or copy the MCP registration command and start a fresh Codex session. You can leave the API proxy off.
+
+For a standalone scheduler on Linux or macOS, run this in the project directory using the installed binaries.
+
+```bash
+agy login --status
+antigravity-tools agy-gateway --root "$PWD" --concurrency 2 --port 8046
+```
+
+In another terminal, register the local MCP bridge once.
+
+```bash
+codex mcp add agy-local -- antigravity-tools agy-mcp
+codex mcp get agy-local
+```
+
+Only one scheduler can own the data directory. Disable scheduling in the app or press Ctrl+C in the server terminal to cancel outstanding tasks and stop. These commands do not install dependencies. See the [AGY scheduling guide in Chinese](docs/AGY_DISPATCH.md).
+
 > Professional Account Management & Protocol Proxy System for AI Services (v5.0.6)
 
 <div align="center">

@@ -730,6 +730,7 @@ pub fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             tracing::info!("[Tray] 退出网关触发，开始全面清理服务与端口...");
+                            crate::agy::shutdown().await;
 
                             let state =
                                 app_handle.state::<crate::commands::proxy::ProxyServiceState>();

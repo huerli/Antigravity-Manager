@@ -1,3 +1,4 @@
+mod agy;
 pub mod commands;
 pub mod constants;
 pub mod error;
@@ -705,6 +706,7 @@ pub fn run() {
         .manage(commands::cloudflared::CloudflaredState::new())
         .manage(AppRuntimeFlags { tray_enabled })
         .setup(|app| {
+            tauri::async_runtime::spawn(agy::restore());
             info!("Setup starting...");
 
             // Initialize log bridge with app handle for debug console
@@ -870,6 +872,7 @@ pub fn run() {
                     }
                     tracing::info!("[Linux Display Guard] Received termination signal in background mode, shutting down cleanly.");
                     linux_display_guard::mark_user_initiated_exit();
+                    crate::agy::shutdown().await;
                     // 信号退出不会走 Tauri 事件循环，签名缓存同样需要尽力落盘。
                     crate::proxy::signature_cache::flush_on_exit();
                     std::process::exit(0);
@@ -942,6 +945,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             greet,
+            agy::agy_dispatch,
             // Account management commands
             commands::list_accounts,
             commands::add_account,
@@ -1191,6 +1195,7 @@ pub fn run() {
                 // Handle app exit - cleanup background tasks and release ports
                 tauri::RunEvent::Exit => {
                     tracing::info!("Application exiting, cleaning up background tasks and releasing ports...");
+                    tauri::async_runtime::block_on(agy::shutdown());
                     // 尽力把签名缓存队列刷入 SQLite，避免直接退出丢失最近写入。
                     crate::proxy::signature_cache::flush_on_exit();
                     if let Some(state) =

@@ -1046,6 +1046,7 @@ function Settings() {
                                         {[
                                             { path: '/', label: t('nav.dashboard'), icon: LayoutDashboard },
                                             { path: '/accounts', label: t('nav.accounts'), icon: Users },
+                                            ...(isTauri() ? [{ path: '/agy', label: t('nav.agy'), icon: Terminal }] : []),
                                             { path: '/api-proxy', label: t('nav.proxy'), icon: Network },
                                             { path: '/apikey-fun', label: t('nav.apikey_fun', '中转站'), icon: KeyRound },
                                             { path: '/monitor', label: t('nav.call_records'), icon: Activity },

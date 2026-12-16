@@ -54,6 +54,10 @@ const router = createBrowserRouter([
         path: 'accounts',
         element: <Accounts />,
       },
+      ...(isTauri() ? [{
+        path: 'agy',
+        lazy: () => import('./pages/AgyTasks'),
+      }] : []),
       {
         path: 'api-proxy',
         element: <ApiProxy />,

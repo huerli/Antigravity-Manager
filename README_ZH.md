@@ -1,4 +1,25 @@
 # Antigravity Tools 🚀
+
+## 快速开始
+
+使用本分支构建的桌面版和已登录的官方 AGY CLI。打开 **AGY 任务 → 配置**，选择可信工作目录并开启调度，在页面提交分析任务。API 反代可以保持关闭。要接入 Codex，复制页面上的 MCP 命令，执行后再打开新的 Codex 会话。
+
+也可以从项目目录运行仅调度任务的命令行服务。以下示例用于 Linux 和 macOS，启动前需已安装本分支的程序。
+
+```bash
+agy login --status
+antigravity-tools agy-gateway --root "$PWD" --concurrency 2 --port 8046
+```
+
+保持上面的终端运行，在另一个终端注册并核对 MCP 服务。
+
+```bash
+codex mcp add agy-local -- antigravity-tools agy-mcp
+codex mcp get agy-local
+```
+
+桌面和命令行共用一个调度器，同一数据目录一次只能启动一个。关闭桌面调度开关或按 Ctrl+C 可取消剩余任务并停止服务。上述命令不会安装依赖。详见[安装、权限和接入示例](docs/AGY_DISPATCH.md)。
+
 > 专业级 AI 账号管理与协议代理系统 (v5.0.6)
 
 <div align="center">
