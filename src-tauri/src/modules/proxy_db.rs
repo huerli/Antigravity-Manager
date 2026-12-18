@@ -1280,8 +1280,23 @@ pub fn save_thinking_record_with_anchor(
 }
 
 pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingRecord>, String> {
+    let mut records = Vec::new();
+    visit_recent_thinking_records(session_key, |rec| {
+        records.push(rec);
+        true
+    })?;
+    records.reverse();
+    Ok(records)
+}
+
+/// Iterate newest first, stopping before older blobs are decompressed.
+/// The visitor runs under the SQLite guard and must not acquire other locks.
+pub(crate) fn visit_recent_thinking_records(
+    session_key: &str,
+    mut visit: impl FnMut(PersistedThinkingRecord) -> bool,
+) -> Result<(), String> {
     if session_key.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let conn = thinking_db()?;
     let mut stmt = conn
@@ -1289,7 +1304,7 @@ pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingR
             "SELECT fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
              FROM thinking_records
              WHERE session_key = ?1
-             ORDER BY id ASC",
+             ORDER BY id DESC",
         )
         .map_err(|e| e.to_string())?;
 
@@ -1314,7 +1329,6 @@ pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingR
         })
         .map_err(|e| e.to_string())?;
 
-    let mut result = Vec::new();
     for row in rows {
         if let Ok((
             fp,
@@ -1328,7 +1342,7 @@ pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingR
         {
             let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
             let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-            result.push(PersistedThinkingRecord {
+            if !visit(PersistedThinkingRecord {
                 fingerprint: fp,
                 thought: unpack_thought(&thought_raw),
                 signature: persist_signature(signature.as_deref()),
@@ -1336,10 +1350,12 @@ pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingR
                 tool_names,
                 visible,
                 context_anchor,
-            });
+            }) {
+                break;
+            }
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 /// 根据 tool_id (因果伪哈希 ID 或原生 ID) 精准穿透点查历史思考

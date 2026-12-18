@@ -17,6 +17,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -30,17 +31,16 @@ pub fn is_sentinel_signature(s: &str) -> bool {
     trimmed == SENTINEL_SIGNATURE || trimmed == LEGACY_SENTINEL_SIGNATURE
 }
 const MAX_SESSIONS: usize = 2000;
+const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+// SQLite retention is independent of how long an inactive session stays in RAM.
+const CACHE_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const WATERMARK_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 fn max_turns_per_session() -> usize {
     crate::proxy::config::get_thinking_max_memory_turns()
 }
 const MAX_BYTES_PER_SESSION: usize = 64 * 1024 * 1024;
 /// Persist last_accessed at most this often. Fill/hydrate is memory-only between writes.
 const TOUCH_PERSIST_INTERVAL: Duration = Duration::from_secs(5 * 60);
-
-fn idle_ttl() -> Duration {
-    let days = crate::proxy::config::get_thinking_retention_days().max(1) as u64;
-    Duration::from_secs(days.saturating_mul(24 * 60 * 60))
-}
 
 const PLACEHOLDER_THOUGHTS: &[&str] = &[
     "...",
@@ -115,24 +115,100 @@ impl ThinkingRecord {
     }
 }
 
+#[derive(Debug, Default)]
+struct CacheUsage {
+    sessions: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
 #[derive(Debug)]
 struct SessionEntry {
     turns: Vec<Arc<ThinkingRecord>>,
     last_access: Instant,
     last_persist_touch: Instant,
     bytes: usize,
-    l2_loaded: bool,
+    usage: Arc<CacheUsage>,
+    active: Arc<AtomicUsize>,
 }
 
 impl SessionEntry {
-    fn new() -> Self {
+    fn new(usage: &Arc<CacheUsage>) -> Self {
+        usage.sessions.fetch_add(1, Ordering::Relaxed);
         Self {
             turns: Vec::new(),
             last_access: Instant::now(),
             last_persist_touch: Instant::now(),
             bytes: 0,
-            l2_loaded: false,
+            usage: usage.clone(),
+            active: Arc::default(),
         }
+    }
+
+    fn set_bytes(&mut self, bytes: usize) {
+        if bytes >= self.bytes {
+            self.usage
+                .bytes
+                .fetch_add(bytes - self.bytes, Ordering::Relaxed);
+        } else {
+            self.usage
+                .bytes
+                .fetch_sub(self.bytes - bytes, Ordering::Relaxed);
+        }
+        self.bytes = bytes;
+    }
+
+    fn trim(&mut self, mut bytes: usize) {
+        let mut drop_count = 0;
+        let max_turns = max_turns_per_session().max(1);
+        while self.turns.len() - drop_count > max_turns || bytes > MAX_BYTES_PER_SESSION {
+            bytes -= record_bytes(&self.turns[drop_count]);
+            drop_count += 1;
+        }
+        self.turns.drain(..drop_count);
+        self.set_bytes(bytes);
+    }
+
+    fn push(&mut self, rec: Arc<ThinkingRecord>) {
+        let bytes = self.bytes + record_bytes(&rec);
+        self.turns.push(rec);
+        self.trim(bytes);
+    }
+
+    fn replace(&mut self, index: usize, rec: Arc<ThinkingRecord>) {
+        let bytes = self.bytes - record_bytes(&self.turns[index]) + record_bytes(&rec);
+        self.turns[index] = rec;
+        self.set_bytes(bytes);
+    }
+}
+
+impl Drop for SessionEntry {
+    fn drop(&mut self) {
+        self.usage.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.usage.sessions.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// Pin the session across SQLite I/O without holding a DashMap guard. An explicit
+// clear can still remove it, so only write back to the same session generation.
+struct SessionPin<'a> {
+    store: &'a ThinkingStore,
+    key: &'a str,
+    active: Arc<AtomicUsize>,
+}
+
+impl SessionPin<'_> {
+    fn entry(&self) -> Option<dashmap::mapref::one::RefMut<'_, String, SessionEntry>> {
+        self.store
+            .sessions
+            .get_mut(self.key)
+            .filter(|entry| Arc::ptr_eq(&entry.active, &self.active))
+    }
+}
+
+impl Drop for SessionPin<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Release);
+        self.store.maybe_evict(self.key);
     }
 }
 
@@ -163,6 +239,8 @@ pub fn thinking_store_stats() -> ThinkingStoreStats {
 
 pub struct ThinkingStore {
     sessions: DashMap<String, SessionEntry>,
+    usage: Arc<CacheUsage>,
+    last_sweep: parking_lot::Mutex<Option<Instant>>,
     watermarks: DashMap<String, SessionWatermark>,
     compaction_events: DashMap<String, (usize, Instant)>,
 }
@@ -171,6 +249,8 @@ impl ThinkingStore {
     pub(crate) fn new() -> Self {
         Self {
             sessions: DashMap::new(),
+            usage: Arc::default(),
+            last_sweep: parking_lot::Mutex::new(None),
             watermarks: DashMap::new(),
             compaction_events: DashMap::new(),
         }
@@ -181,31 +261,57 @@ impl ThinkingStore {
         INSTANCE.get_or_init(ThinkingStore::new)
     }
 
-    fn maybe_evict(&self, keep_key: &str) {
-        // [FIX #3697] 水位标与压缩事件 TTL 淘汰必须独立执行，严禁被 sessions.len() <= MAX_SESSIONS 提前截断导致无界内存泄漏。
-        // 会话水位线仅用于两轮之间宏观压缩检测，保留 2 小时 (7200s) 即可，无须保留数周堆积 DashMap。
-        self.watermarks
-            .retain(|_, w| w.last_seen.elapsed() < Duration::from_secs(7200));
-        self.compaction_events
-            .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(60));
+    pub(crate) fn sweep_idle(&self) {
+        self.maybe_evict("");
+    }
 
-        if self.sessions.len() <= MAX_SESSIONS {
+    fn maybe_evict(&self, keep_key: &str) {
+        // Batch pressure evictions so filling the cache does not turn each
+        // subsequent insertion into a full scan. Never called under a shard lock.
+        let mut last = self.last_sweep.lock();
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
+            *last = Some(Instant::now());
+            self.sessions.retain(|_, e| {
+                e.active.load(Ordering::Acquire) != 0 || e.last_access.elapsed() < CACHE_IDLE_TTL
+            });
+            // [FIX #3697] These tables also expire when the session map is empty.
+            self.watermarks
+                .retain(|_, w| w.last_seen.elapsed() < WATERMARK_TTL);
+            self.compaction_events
+                .retain(|_, (_, t)| t.elapsed() < Duration::from_secs(60));
+        }
+
+        let bytes = self.usage.bytes.load(Ordering::Relaxed);
+        let sessions = self.usage.sessions.load(Ordering::Relaxed);
+        if bytes <= MAX_CACHE_BYTES && sessions <= MAX_SESSIONS {
             return;
         }
-        self.sessions
-            .retain(|_, e| e.last_access.elapsed() < idle_ttl());
-        if self.sessions.len() <= MAX_SESSIONS {
-            return;
-        }
-        if let Some(oldest_key) = self
+        let target_bytes = if bytes > MAX_CACHE_BYTES {
+            MAX_CACHE_BYTES * 7 / 8
+        } else {
+            MAX_CACHE_BYTES
+        };
+        let target_sessions = if sessions > MAX_SESSIONS {
+            MAX_SESSIONS * 7 / 8
+        } else {
+            MAX_SESSIONS
+        };
+        let mut candidates: Vec<_> = self
             .sessions
             .iter()
-            .min_by_key(|e| e.last_access)
-            .map(|e| e.key().clone())
-        {
-            if oldest_key != keep_key {
-                self.sessions.remove(&oldest_key);
+            .filter(|e| e.key() != keep_key && e.active.load(Ordering::Acquire) == 0)
+            .map(|e| (e.last_access, e.key().clone()))
+            .collect();
+        candidates.sort_unstable_by_key(|(access, _)| *access);
+        for (access, key) in candidates {
+            if self.usage.bytes.load(Ordering::Relaxed) <= target_bytes
+                && self.usage.sessions.load(Ordering::Relaxed) <= target_sessions
+            {
+                break;
             }
+            self.sessions.remove_if(&key, |_, e| {
+                e.last_access == access && e.active.load(Ordering::Acquire) == 0
+            });
         }
     }
 
@@ -219,108 +325,59 @@ impl ThinkingStore {
             return;
         }
 
-        let rec_bytes = record_bytes(&rec);
-
-        self.maybe_evict(store_key);
-
-        // Always hydrate L2 before appending. Otherwise the first capture after a
-        // process start can mark l2_loaded=true with only the new turn and permanently
-        // shadow older SQLite history on subsequent hydrate/restore calls.
-        let needs_l2 = self
-            .sessions
-            .get(store_key)
-            .map(|e| !e.l2_loaded)
-            .unwrap_or(true);
-        if needs_l2 {
-            let _ = self.load_turns(store_key);
-        }
-
-        let persist = {
-            let mut entry = self
-                .sessions
-                .entry(store_key.to_string())
-                .or_insert_with(SessionEntry::new);
-            entry.last_access = Instant::now();
-            entry.l2_loaded = true;
-
-            let merge_last = entry
+        // Hydrate before appending so a first capture never shadows older L2 history.
+        let pin = self.pin_session(store_key);
+        let saved = {
+            let Some(mut entry) = pin.entry() else {
+                return;
+            };
+            let mut rec = rec;
+            let merge = entry
                 .turns
                 .last()
                 .is_some_and(|last| can_merge_records(last, &rec));
-
-            if merge_last {
-                let (stronger, old_text_bytes, preserved_anchor) = {
-                    let last = entry.turns.last().expect("merge_last");
-                    let preserved_anchor = if normalize_context_anchor(&rec.context_anchor)
-                        .is_none()
-                        && normalize_context_anchor(&last.context_anchor).is_some()
-                    {
-                        Some(last.context_anchor.clone())
-                    } else {
-                        None
-                    };
-                    (
-                        rec.thought.len() >= last.thought.len()
-                            || rec.signature.as_ref().map(|s| s.len()).unwrap_or(0)
-                                > last.signature.as_ref().map(|s| s.len()).unwrap_or(0),
-                        last.thought.len() + last.visible.len(),
-                        preserved_anchor,
-                    )
-                };
-                if stronger {
-                    let mut merged_rec = rec;
-                    if let Some(anchor) = preserved_anchor {
-                        merged_rec.context_anchor = anchor;
-                    }
-                    let merged_bytes = record_bytes(&merged_rec);
-                    entry.bytes = entry.bytes.saturating_sub(old_text_bytes);
-                    {
-                        let last_arc = entry.turns.last_mut().expect("merge_last");
-                        *Arc::make_mut(last_arc) = merged_rec;
-                    }
-                    entry.bytes = entry.bytes.saturating_add(merged_bytes);
-                    entry.turns.last().cloned()
-                } else {
-                    None
-                }
-            } else {
-                entry.turns.push(Arc::new(rec));
-                entry.bytes = entry.bytes.saturating_add(rec_bytes);
-                while entry.turns.len() > max_turns_per_session()
-                    || entry.bytes > MAX_BYTES_PER_SESSION
+            if merge {
+                let last = entry.turns.last().expect("merge");
+                if rec.thought.len() < last.thought.len()
+                    && rec.signature.as_ref().map_or(0, String::len)
+                        <= last.signature.as_ref().map_or(0, String::len)
                 {
-                    if let Some(old) = entry.turns.first() {
-                        let old_bytes = old.thought.len()
-                            + old.signature.as_ref().map(|s| s.len()).unwrap_or(0)
-                            + old.visible.len();
-                        entry.bytes = entry.bytes.saturating_sub(old_bytes);
-                    }
-                    if entry.turns.is_empty() {
-                        break;
-                    }
-                    entry.turns.remove(0);
+                    return;
                 }
-                entry.turns.last().cloned()
+                if normalize_context_anchor(&rec.context_anchor).is_none()
+                    && normalize_context_anchor(&last.context_anchor).is_some()
+                {
+                    rec.context_anchor = last.context_anchor.clone();
+                }
             }
+            // Even a single oversized turn must still reach SQLite.
+            let saved = Arc::new(rec);
+            if merge {
+                let index = entry.turns.len() - 1;
+                entry.replace(index, saved.clone());
+                let bytes = entry.bytes;
+                entry.trim(bytes);
+            } else {
+                entry.push(saved.clone());
+            }
+            saved
         };
 
-        if let Some(saved) = persist {
-            if let Err(e) = crate::modules::proxy_db::save_thinking_record_with_anchor(
+        if let Err(e) = crate::modules::proxy_db::save_thinking_record_with_anchor(
+            store_key,
+            &saved.fingerprint,
+            &saved.thought,
+            saved.signature.as_deref(),
+            &saved.tool_ids,
+            &saved.tool_names,
+            &saved.visible,
+            Some(&saved.context_anchor),
+        ) {
+            tracing::warn!(
+                "[ThinkingStore] Failed to persist record for {}: {}",
                 store_key,
-                &saved.fingerprint,
-                &saved.thought,
-                saved.signature.as_deref(),
-                &saved.tool_ids,
-                &saved.tool_names,
-                &saved.visible,
-                Some(&saved.context_anchor),
-            ) {
-                tracing::warn!(
-                    "[ThinkingStore] Failed to persist record for {}: {}",
-                    store_key,
-                    e
-                );
-            }
+                e
+            );
         }
     }
 
@@ -343,79 +400,72 @@ impl ThinkingStore {
         }
     }
 
-    fn load_turns(&self, store_key: &str) -> Vec<Arc<ThinkingRecord>> {
-        if let Some(e) = self.sessions.get(store_key) {
-            // Trust warm non-empty memory. An empty l2_loaded entry is treated as
-            // stale (e.g. first hydrate before any capture) and reloads from SQLite.
-            if e.l2_loaded && !e.turns.is_empty() {
-                let turns = e.turns.clone();
-                drop(e);
-                if let Some(mut entry) = self.sessions.get_mut(store_key) {
-                    entry.last_access = Instant::now();
-                }
-                return turns;
+    fn pin_session<'a>(&'a self, store_key: &'a str) -> SessionPin<'a> {
+        let pin = {
+            let mut entry = self
+                .sessions
+                .entry(store_key.to_owned())
+                .or_insert_with(|| SessionEntry::new(&self.usage));
+            entry.last_access = Instant::now();
+            entry.active.fetch_add(1, Ordering::Relaxed);
+            let pin = SessionPin {
+                store: self,
+                key: store_key,
+                active: entry.active.clone(),
+            };
+            if !entry.turns.is_empty() {
+                return pin;
             }
-        }
-
-        let persisted = match crate::modules::proxy_db::load_thinking_records(store_key) {
-            Ok(records) => records,
-            Err(e) => {
-                tracing::warn!(
-                    "[ThinkingStore] Failed to load L2 records for {}: {}",
-                    store_key,
-                    e
-                );
-                Vec::new()
-            }
+            pin
         };
-        let loaded_len = persisted.len();
-        let mut entry = self
-            .sessions
-            .entry(store_key.to_string())
-            .or_insert_with(SessionEntry::new);
-        if entry.turns.is_empty() && !persisted.is_empty() {
-            let max_turns = max_turns_per_session().max(1);
-            let mut restored: Vec<ThinkingRecord> = persisted
-                .into_iter()
-                .map(|p| ThinkingRecord {
-                    fingerprint: p.fingerprint,
-                    thought: p.thought,
-                    signature: p.signature,
-                    tool_ids: p.tool_ids,
-                    tool_names: p.tool_names,
-                    visible: p.visible,
-                    context_anchor: p.context_anchor,
-                })
-                .filter(ThinkingRecord::is_capturable)
-                .collect();
-            if restored.len() > max_turns {
-                let excess = restored.len() - max_turns;
-                restored.drain(0..excess);
+
+        // Empty entries may predate a capture. Recheck SQLite, reading only
+        // the newest capturable suffix and never holding a shard lock over I/O.
+        let max_turns = max_turns_per_session().max(1);
+        let mut turns = Vec::new();
+        let mut bytes = 0;
+        let mut found = false;
+        let result = crate::modules::proxy_db::visit_recent_thinking_records(store_key, |p| {
+            found = true;
+            let rec = ThinkingRecord {
+                fingerprint: p.fingerprint,
+                thought: p.thought,
+                signature: p.signature,
+                tool_ids: p.tool_ids,
+                tool_names: p.tool_names,
+                visible: p.visible,
+                context_anchor: p.context_anchor,
+            };
+            if !rec.is_capturable() {
+                return true;
             }
-            for rec in restored {
-                entry.bytes += record_bytes(&rec);
-                entry.turns.push(Arc::new(rec));
+            let size = record_bytes(&rec);
+            if bytes + size > MAX_BYTES_PER_SESSION {
+                return false;
             }
-            while entry.bytes > MAX_BYTES_PER_SESSION && entry.turns.len() > 1 {
-                let removed = entry.turns.remove(0);
-                entry.bytes = entry.bytes.saturating_sub(record_bytes(&removed));
-            }
-            tracing::info!(
-                "[ThinkingStore] Restored {} turns from SQLite L2 for session {}",
-                entry.turns.len(),
-                store_key
+            bytes += size;
+            turns.push(Arc::new(rec));
+            turns.len() < max_turns
+        });
+        if let Err(e) = result {
+            tracing::warn!(
+                "[ThinkingStore] Failed to load L2 records for {}: {}",
+                store_key,
+                e
             );
         }
-        entry.l2_loaded = true;
-        entry.last_access = Instant::now();
-        entry.last_persist_touch = Instant::now();
-        let turns = entry.turns.clone();
-        drop(entry);
-        self.maybe_evict(store_key);
-        if loaded_len > 0 {
+        if found {
+            turns.reverse();
+            if let Some(mut entry) = pin.entry() {
+                if entry.turns.is_empty() {
+                    entry.turns = turns;
+                    entry.set_bytes(bytes);
+                    entry.last_persist_touch = Instant::now();
+                }
+            }
             let _ = crate::modules::proxy_db::touch_thinking_session(store_key);
         }
-        turns
+        pin
     }
 
     /// Capture real thinking from the inbound request without re-appending
@@ -458,7 +508,10 @@ impl ThinkingStore {
             return;
         }
 
-        let existing = self.load_turns(store_key);
+        let pin = self.pin_session(store_key);
+        let Some(existing) = pin.entry().map(|e| e.turns.clone()) else {
+            return;
+        };
         let mut used = vec![false; existing.len()];
         let mut to_append = Vec::new();
         let mut to_upgrade: Vec<(usize, ThinkingRecord)> = Vec::new();
@@ -475,33 +528,37 @@ impl ThinkingStore {
         }
 
         if !to_upgrade.is_empty() {
-            if let Some(mut entry) = self.sessions.get_mut(store_key) {
-                for (idx, rec) in &to_upgrade {
-                    if *idx >= entry.turns.len() {
+            let mut persist = None;
+            if let Some(mut entry) = pin.entry() {
+                for (idx, rec) in to_upgrade {
+                    // A concurrent append can shift the history while matching.
+                    if !entry
+                        .turns
+                        .get(idx)
+                        .is_some_and(|old| Arc::ptr_eq(old, &existing[idx]))
+                    {
                         continue;
                     }
-                    let new_bytes = record_bytes(rec);
-                    let old_bytes = record_bytes(&entry.turns[*idx]);
-                    entry.bytes = entry
-                        .bytes
-                        .saturating_sub(old_bytes)
-                        .saturating_add(new_bytes);
-                    *Arc::make_mut(&mut entry.turns[*idx]) = rec.clone();
+                    let rec = Arc::new(rec);
+                    entry.replace(idx, rec.clone());
+                    if idx + 1 == entry.turns.len() {
+                        persist = Some(rec);
+                    }
                 }
+                let bytes = entry.bytes;
+                entry.trim(bytes);
             }
-            if let Some((idx, rec)) = to_upgrade.last() {
-                if *idx + 1 == existing.len() {
-                    let _ = crate::modules::proxy_db::save_thinking_record_with_anchor(
-                        store_key,
-                        &rec.fingerprint,
-                        &rec.thought,
-                        rec.signature.as_deref(),
-                        &rec.tool_ids,
-                        &rec.tool_names,
-                        &rec.visible,
-                        Some(&rec.context_anchor),
-                    );
-                }
+            if let Some(rec) = persist {
+                let _ = crate::modules::proxy_db::save_thinking_record_with_anchor(
+                    store_key,
+                    &rec.fingerprint,
+                    &rec.thought,
+                    rec.signature.as_deref(),
+                    &rec.tool_ids,
+                    &rec.tool_names,
+                    &rec.visible,
+                    Some(&rec.context_anchor),
+                );
             }
         }
 
@@ -528,7 +585,10 @@ impl ThinkingStore {
         }
 
         let compaction_boundary = determine_compaction_boundary(contents, Some(store_key));
-        let mut records = self.load_turns(store_key);
+        let pin = self.pin_session(store_key);
+        let Some(mut records) = pin.entry().map(|e| e.turns.clone()) else {
+            return 0;
+        };
 
         // 收集所有的 model 轮次元信息
         struct ModelTurnMeta {
@@ -1000,10 +1060,13 @@ impl ThinkingStore {
                 used.push(true);
                 let new_idx = records.len() - 1;
                 turn.matched_record_idx = Some(new_idx);
-                // 同步注册回内存会话实体，确保后续轮次无需重复点查
-                if let Some(mut entry) = self.sessions.get_mut(store_key) {
-                    entry.bytes = entry.bytes.saturating_add(record_bytes(&rec_arc));
-                    entry.turns.push(rec_arc);
+                // Older point lookups must not displace the latest captured response.
+                if let Some(mut entry) = pin.entry() {
+                    if entry.turns.len() < max_turns_per_session()
+                        && entry.bytes + record_bytes(&rec_arc) <= MAX_BYTES_PER_SESSION
+                    {
+                        entry.push(rec_arc);
+                    }
                 }
             }
         }
@@ -1304,10 +1367,7 @@ impl ThinkingStore {
                 entry.last_seen = Instant::now();
             }
         } else {
-            if self.watermarks.len() > MAX_SESSIONS {
-                self.watermarks
-                    .retain(|_, w| w.last_seen.elapsed() < idle_ttl());
-            }
+            self.maybe_evict(clean_key);
             self.watermarks.insert(
                 clean_key.to_string(),
                 SessionWatermark {
@@ -1356,6 +1416,7 @@ impl ThinkingStore {
                 }
                 new_turns.push(rec.clone());
             }
+            entry.set_bytes(new_turns.iter().map(|r| record_bytes(r)).sum());
             entry.turns = new_turns;
         }
 
@@ -1396,6 +1457,7 @@ impl ThinkingStore {
                     new_turns.push(rec.clone());
                 }
             }
+            entry.set_bytes(new_turns.iter().map(|r| record_bytes(r)).sum());
             entry.turns = new_turns;
         }
 
@@ -1509,7 +1571,7 @@ impl ThinkingStore {
             }
 
             let dropped = entry.turns.len() - keep.len();
-            entry.bytes = keep.iter().map(|r| record_bytes(r)).sum();
+            entry.set_bytes(keep.iter().map(|r| record_bytes(r)).sum());
             let fps: Vec<String> = keep.iter().map(|r| r.fingerprint.clone()).collect();
             entry.turns = keep;
             tracing::info!(
@@ -3411,7 +3473,20 @@ fn is_capturable_thought(thought: &str, signature: Option<&str>, has_tool_calls:
 }
 
 fn record_bytes(rec: &ThinkingRecord) -> usize {
-    rec.thought.len() + rec.signature.as_ref().map(|s| s.len()).unwrap_or(0) + rec.visible.len()
+    // Include spare String/Vec capacity retained by streamed or decompressed records.
+    std::mem::size_of::<ThinkingRecord>()
+        + rec.thought.capacity()
+        + rec.signature.as_ref().map_or(0, String::capacity)
+        + rec.visible.capacity()
+        + rec.fingerprint.capacity()
+        + rec.context_anchor.capacity()
+        + (rec.tool_ids.capacity() + rec.tool_names.capacity()) * std::mem::size_of::<String>()
+        + rec
+            .tool_ids
+            .iter()
+            .chain(&rec.tool_names)
+            .map(String::capacity)
+            .sum::<usize>()
 }
 
 fn normalize_context_anchor(anchor: &str) -> Option<&str> {

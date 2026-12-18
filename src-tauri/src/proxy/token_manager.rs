@@ -597,6 +597,7 @@ impl TokenManager {
                                     swept
                                 );
                             }
+                            crate::proxy::thinking_store::ThinkingStore::global().sweep_idle();
                             crate::modules::memory_stats::maybe_periodic_trim();
                         }
                     }
