@@ -471,6 +471,15 @@ impl ThinkingStore {
     /// Capture real thinking from the inbound request without re-appending
     /// history that is already stored. Placeholder blocks are ignored.
     pub fn ingest_from_contents(&self, store_key: &str, contents: &[Value]) {
+        self.ingest_with_history(store_key, contents, &HashMap::new());
+    }
+
+    fn ingest_with_history(
+        &self,
+        store_key: &str,
+        contents: &[Value],
+        historical: &HashMap<usize, String>,
+    ) {
         if !crate::proxy::config::is_thinking_store_enabled() || store_key.is_empty() {
             return;
         }
@@ -479,7 +488,8 @@ impl ThinkingStore {
 
         let mut incoming: Vec<ThinkingRecord> = Vec::new();
         for (c_idx, content) in contents.iter().enumerate() {
-            if compaction_boundary.map_or(false, |b| c_idx <= b) {
+            if historical.contains_key(&c_idx) || compaction_boundary.map_or(false, |b| c_idx <= b)
+            {
                 continue;
             }
             let role = content.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -577,6 +587,16 @@ impl ThinkingStore {
         contents: &mut Vec<Value>,
         target_model: Option<&str>,
     ) -> usize {
+        self.restore_with_history(store_key, contents, target_model, &mut HashMap::new())
+    }
+
+    fn restore_with_history(
+        &self,
+        store_key: &str,
+        contents: &mut [Value],
+        target_model: Option<&str>,
+        historical: &mut HashMap<usize, String>,
+    ) -> usize {
         if !crate::proxy::config::is_thinking_store_enabled() {
             return 0;
         }
@@ -628,12 +648,7 @@ impl ThinkingStore {
             let (visible, tool_ids, tool_names, existing_thought) =
                 inspect_parts_with_anchor(parts, &anchor);
             let existing_sig = parts.iter().find_map(|p| {
-                let sig = p
-                    .get("thoughtSignature")
-                    .or_else(|| p.get("thought_signature"))
-                    .and_then(|s| s.as_str())
-                    .filter(|s| is_real_signature(s))
-                    .map(str::to_string);
+                let sig = real_part_signature(p).map(str::to_string);
                 sig.or_else(|| {
                     p.get("functionCall")
                         .and_then(|fc| fc.get("id"))
@@ -697,6 +712,7 @@ impl ThinkingStore {
                 let norm = normalize_signature_for_comparison(sig);
                 if let Some(&rec_idx) = by_sig.get(norm.as_ref()) {
                     if !used[rec_idx] {
+                        turn.matched_record_idx = Some(rec_idx);
                         used[rec_idx] = true;
                         continue;
                     }
@@ -716,6 +732,7 @@ impl ThinkingStore {
                                     || records[i].tool_names.is_empty()
                                     || turn.tool_names == records[i].tool_names)
                         }) {
+                            turn.matched_record_idx = Some(rec_idx);
                             used[rec_idx] = true;
                             claimed = true;
                             break;
@@ -757,6 +774,7 @@ impl ThinkingStore {
                     }
                 });
                 if let Some(rec_idx) = matched_idx {
+                    turn.matched_record_idx = Some(rec_idx);
                     used[rec_idx] = true;
                 }
             }
@@ -967,7 +985,7 @@ impl ThinkingStore {
         // Phase 3.5: L2 SQLite 精准穿透回捞 (针对超过内存容量淘汰或冷启动的历史轮次)
         // 核心原则：淘汰轮次绝不盲目降级占位符！优先通过 signature / tool_id / fingerprint 从 SQLite 索引中精准回捞
         for turn in model_turns.iter_mut() {
-            if turn.already_complete || turn.matched_record_idx.is_some() {
+            if turn.matched_record_idx.is_some() {
                 continue;
             }
 
@@ -1002,6 +1020,12 @@ impl ThinkingStore {
                         });
                     }
                 }
+            }
+
+            // An unclaimed complete client turn needs only an exact signature
+            // check. A new signature can legitimately repeat the same text.
+            if turn.already_complete && fetched_rec.is_none() {
+                continue;
             }
 
             // 1. 工具调用精准穿透点查 (利用 primary_tool_id Partial Index，纳秒级命中)
@@ -1055,19 +1079,26 @@ impl ThinkingStore {
             }
 
             if let Some(rec) = fetched_rec {
-                let rec_arc = Arc::new(rec);
-                records.push(rec_arc.clone());
-                used.push(true);
-                let new_idx = records.len() - 1;
-                turn.matched_record_idx = Some(new_idx);
-                // Older point lookups must not displace the latest captured response.
-                if let Some(mut entry) = pin.entry() {
-                    if entry.turns.len() < max_turns_per_session()
-                        && entry.bytes + record_bytes(&rec_arc) <= MAX_BYTES_PER_SESSION
-                    {
-                        entry.push(rec_arc);
-                    }
+                // Point lookups are historical, never a new tail in L1 or SQLite.
+                // Compare the original client data before filling the missing parts.
+                let improved_thought = is_meaningful_thought(&turn.existing_thought)
+                    && (!is_meaningful_thought(&rec.thought)
+                        || turn.existing_thought.len() > rec.thought.len());
+                let improved_signature = contents[turn.content_idx]["parts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(real_part_signature)
+                    .any(|s| s.len() > rec.signature.as_ref().map_or(0, String::len));
+                if !improved_thought && !improved_signature {
+                    historical.insert(turn.content_idx, rec.fingerprint.clone());
                 }
+                if turn.already_complete {
+                    continue;
+                }
+                turn.matched_record_idx = Some(records.len());
+                records.push(Arc::new(rec));
+                used.push(true);
             }
         }
 
@@ -1475,6 +1506,15 @@ impl ThinkingStore {
     /// Drop thinking records that no longer appear in the (possibly compressed) history.
     /// Always keeps the newest 2 turns so the latest unused response thinking is not lost.
     pub fn prune_orphaned_records(&self, store_key: &str, contents: &[Value]) {
+        self.prune_with_history(store_key, contents, &HashMap::new());
+    }
+
+    fn prune_with_history(
+        &self,
+        store_key: &str,
+        contents: &[Value],
+        historical: &HashMap<usize, String>,
+    ) {
         if !crate::proxy::config::is_thinking_store_enabled() || store_key.is_empty() {
             return;
         }
@@ -1532,7 +1572,7 @@ impl ThinkingStore {
             }
         }
 
-        let keep_fps = {
+        let mut keep_fps = {
             let Some(mut entry) = self.sessions.get_mut(store_key) else {
                 return;
             };
@@ -1583,6 +1623,7 @@ impl ThinkingStore {
         };
 
         // Delete orphans by fingerprint. Never DELETE+re-INSERT the kept blobs.
+        keep_fps.extend(historical.values().cloned());
         let _ = crate::modules::proxy_db::delete_thinking_records_except_fingerprints(
             store_key, &keep_fps,
         );
@@ -1912,12 +1953,14 @@ pub fn hydrate_gemini_contents_with_model(
     let store = ThinkingStore::global();
     store.touch_session(store_key);
     // 优先执行拓扑还原，保证历史已有记录对齐为真实真签名
-    let restored = store.restore_gemini_contents_with_model(store_key, contents, target_model);
+    // Only keep content indices and fingerprints across phases, never the restored blobs.
+    let mut historical = HashMap::new();
+    let restored = store.restore_with_history(store_key, contents, target_model, &mut historical);
     // 只有在完成还原后，若仍有客户端自带的合法实质思考块，才安全吸纳进库
     if contents_have_capturable_thought(contents) {
-        store.ingest_from_contents(store_key, contents);
+        store.ingest_with_history(store_key, contents, &historical);
     }
-    store.prune_orphaned_records(store_key, contents);
+    store.prune_with_history(store_key, contents, &historical);
     restored
 }
 
@@ -3658,10 +3701,14 @@ fn turn_needs_restore(parts: &[Value], existing_thought: &str) -> bool {
 }
 
 fn part_has_signature(part: &Value) -> bool {
+    real_part_signature(part).is_some()
+}
+
+fn real_part_signature(part: &Value) -> Option<&str> {
     part.get("thoughtSignature")
         .or_else(|| part.get("thought_signature"))
         .and_then(|s| s.as_str())
-        .is_some_and(is_real_signature)
+        .filter(|s| is_real_signature(s))
 }
 
 fn write_canonical_json(val: &Value, out: &mut Vec<u8>) {
