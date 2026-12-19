@@ -64,15 +64,28 @@ const getTokenClass = (type: string) => {
     }
 };
 
-// 全局分词缓存池：避免滚动时对已视化过的单行重复执行正则拆词，大幅削减 CPU 占用
+// 全局分词缓存池：避免滚动时对已视化过的单行重复执行正则拆词，同时限制单行长度与总字符预算并在卸载后释放
 const tokenCache = new Map<string, LineToken[]>();
+const MAX_CACHED_LINE_CHARS = 4096;
+const MAX_TOKEN_CACHE_ENTRIES = 2000;
+const MAX_TOKEN_CACHE_CHARS = 2_000_000;
+let tokenCacheChars = 0;
+let activePayloadViewerCount = 0;
+
+const clearTokenCache = () => {
+    tokenCache.clear();
+    tokenCacheChars = 0;
+};
 
 // 100% 无损单行 JSON 极速分词器：末尾带 [\s\S] 保证字符绝对零丢失，同时采用 O(1) 字符码快速分支
 const tokenizeJsonLine = (line: string): LineToken[] => {
     if (!line) return [];
 
-    const cached = tokenCache.get(line);
-    if (cached) return cached;
+    const cacheable = line.length <= MAX_CACHED_LINE_CHARS;
+    if (cacheable) {
+        const cached = tokenCache.get(line);
+        if (cached) return cached;
+    }
 
     const tokenRegex = /("(?:\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]|\s+|[^"{}[\],:\s]+|[\s\S])/g;
 
@@ -104,10 +117,16 @@ const tokenizeJsonLine = (line: string): LineToken[] => {
         tokens.push({ text, type, start, end });
     }
 
-    if (tokenCache.size > 10000) {
-        tokenCache.clear();
+    if (cacheable) {
+        if (
+            tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES ||
+            tokenCacheChars + line.length > MAX_TOKEN_CACHE_CHARS
+        ) {
+            clearTokenCache();
+        }
+        tokenCache.set(line, tokens);
+        tokenCacheChars += line.length;
     }
-    tokenCache.set(line, tokens);
 
     return tokens;
 };
@@ -341,6 +360,15 @@ export const VirtualizedPayloadViewer: React.FC<VirtualizedPayloadViewerProps> =
     hideCardHeader = false,
 }) => {
     const { t } = useTranslation();
+    useEffect(() => {
+        activePayloadViewerCount += 1;
+        return () => {
+            activePayloadViewerCount = Math.max(0, activePayloadViewerCount - 1);
+            if (activePayloadViewerCount === 0) {
+                clearTokenCache();
+            }
+        };
+    }, []);
     const resolvedHeaderTitle = useMemo(() => {
         if (headerSectionTitle) return headerSectionTitle;
         if (cardId === 'req') return t('monitor.details.req_headers', '请求头 (Headers)');

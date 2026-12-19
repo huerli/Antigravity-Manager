@@ -3570,6 +3570,67 @@ pub fn get_logs_filtered(
     Ok(logs)
 }
 
+/// Stream all logs directly to a JSON file without loading the entire table into memory.
+pub fn export_all_logs_to_file(file_path: &str) -> Result<usize, String> {
+    use std::io::{BufWriter, Write};
+
+    let conn = connect_db()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, timestamp, method, url, status, duration, model, error,
+                request_body, upstream_request_body, response_body, input_tokens, output_tokens,
+                cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
+                request_headers, upstream_request_headers, response_headers,
+                session_id, upstream_model
+         FROM request_logs
+         ORDER BY timestamp DESC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let file =
+        std::fs::File::create(file_path).map_err(|e| format!("Failed to create file: {}", e))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    writer
+        .write_all(b"[")
+        .map_err(|e| format!("Failed to write file: {}", e))?;
+
+    let logs_iter = stmt
+        .query_map([], map_request_log_row)
+        .map_err(|e| e.to_string())?;
+
+    let mut count = 0usize;
+    for log_res in logs_iter {
+        let log = log_res.map_err(|e| e.to_string())?;
+        if count == 0 {
+            writer
+                .write_all(b"\n")
+                .map_err(|e| format!("Failed to write file: {}", e))?;
+        } else {
+            writer
+                .write_all(b",\n")
+                .map_err(|e| format!("Failed to write file: {}", e))?;
+        }
+        serde_json::to_writer_pretty(&mut writer, &log)
+            .map_err(|e| format!("Failed to serialize logs: {}", e))?;
+        count += 1;
+    }
+
+    if count > 0 {
+        writer
+            .write_all(b"\n]\n")
+            .map_err(|e| format!("Failed to write file: {}", e))?;
+    } else {
+        writer
+            .write_all(b"]\n")
+            .map_err(|e| format!("Failed to write file: {}", e))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("Failed to flush file: {}", e))?;
+
+    Ok(count)
+}
+
 /// Get all logs with full details for export
 pub fn get_all_logs_for_export() -> Result<Vec<ProxyRequestLog>, String> {
     let conn = connect_db()?;

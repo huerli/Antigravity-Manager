@@ -665,6 +665,7 @@ where
     E2: std::fmt::Debug + Send + 'static,
 {
     let stream = async_stream::stream! {
+        let mut original_body = Some(original_body);
         let mut buffer = BytesMut::new();
         let mut saw_thought = false;
         let mut saw_content = false;
@@ -721,6 +722,10 @@ where
                             ) {
                                 yield Ok(chunk);
                             }
+                            if (saw_content || saw_tool_call) && original_body.is_some() {
+                                // Once real content or a tool call has streamed, auto-heal cannot trigger.
+                                original_body = None;
+                            }
                         } else {
                             // 保持非 data 行（如保活注释）正常下发
                             yield Ok(Bytes::from(format!("{}\n\n", line)));
@@ -767,6 +772,9 @@ where
                             ) {
                                 yield Ok(chunk);
                             }
+                            if (saw_content || saw_tool_call) && original_body.is_some() {
+                                original_body = None;
+                            }
                         }
                     } else {
                         yield Ok(Bytes::from(format!("{}\n\n", line)));
@@ -800,7 +808,9 @@ where
             .await;
 
             if has_budget {
-                let mut current_body = original_body.clone();
+                let Some(mut current_body) = original_body.take() else {
+                    return;
+                };
                 let mut last_retry_empty_stop = false;
                 for attempt in 1..=MAX_PREMATURE_EMPTY_RETRIES {
                     let (next_body, degraded) =
@@ -1019,8 +1029,12 @@ where
             // 发射 SSE 心跳注释保持客户端下游连接存活
             yield Ok(Bytes::from(": auto-healing empty thinking\n\n"));
 
+            let Some(original_body) = original_body.take() else {
+                return;
+            };
             let prompt = resolve_continuation_prompt(&original_body);
             let heal_body = create_auto_heal_continuation_body(&original_body, prompt);
+            drop(original_body);
 
             match retry_call(heal_body).await {
                 Ok(mut stream2) => {

@@ -849,35 +849,40 @@ pub async fn get_proxy_logs_count() -> Result<u64, String> {
     crate::modules::proxy_db::get_logs_count()
 }
 
-/// 导出所有日志到指定文件
+/// 导出所有日志到指定文件（流式写盘，避免整库载入内存）
 #[tauri::command]
 pub async fn export_proxy_logs(file_path: String) -> Result<usize, String> {
-    let logs = crate::modules::proxy_db::get_all_logs_for_export()?;
-    let count = logs.len();
-
-    let json = serde_json::to_string_pretty(&logs)
-        .map_err(|e| format!("Failed to serialize logs: {}", e))?;
-
-    std::fs::write(&file_path, json).map_err(|e| format!("Failed to write file: {}", e))?;
-
-    Ok(count)
+    tokio::task::spawn_blocking(move || {
+        crate::modules::proxy_db::export_all_logs_to_file(&file_path)
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {}", e))?
 }
 
 /// 导出指定的日志JSON到文件
 #[tauri::command]
 pub async fn export_proxy_logs_json(file_path: String, json_data: String) -> Result<usize, String> {
-    // Parse to count items
-    let logs: Vec<serde_json::Value> =
-        serde_json::from_str(&json_data).map_err(|e| format!("Failed to parse JSON: {}", e))?;
-    let count = logs.len();
+    tokio::task::spawn_blocking(move || {
+        use std::io::{BufWriter, Write};
 
-    // Pretty print
-    let pretty_json =
-        serde_json::to_string_pretty(&logs).map_err(|e| format!("Failed to serialize: {}", e))?;
+        let logs: Vec<serde_json::Value> = serde_json::from_str(&json_data)
+            .map_err(|e| format!("Failed to parse JSON: {}", e))?;
+        drop(json_data);
+        let count = logs.len();
 
-    std::fs::write(&file_path, pretty_json).map_err(|e| format!("Failed to write file: {}", e))?;
+        let file = std::fs::File::create(&file_path)
+            .map_err(|e| format!("Failed to write file: {}", e))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        serde_json::to_writer_pretty(&mut writer, &logs)
+            .map_err(|e| format!("Failed to serialize: {}", e))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to write file: {}", e))?;
 
-    Ok(count)
+        Ok(count)
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {}", e))?
 }
 
 /// 获取带搜索条件的日志数量

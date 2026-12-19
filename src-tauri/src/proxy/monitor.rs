@@ -246,13 +246,26 @@ impl ProxyRequestLog {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct UpstreamCapture {
+    capture_body: bool,
     body: Option<String>,
     headers: Option<String>,
     attempts: Option<Vec<crate::proxy::upstream::client::FallbackAttemptLog>>,
     account_id: Option<String>,
     account_email: Option<String>,
+}
+
+impl Default for UpstreamCapture {
+    fn default() -> Self {
+        Self {
+            capture_body: true,
+            body: None,
+            headers: None,
+            attempts: None,
+            account_id: None,
+            account_email: None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -264,13 +277,23 @@ tokio::task_local! {
 
 impl UpstreamRequestBodyHolder {
     pub fn new() -> Self {
+        Self::with_capture_body(true)
+    }
+
+    pub fn with_capture_body(capture_body: bool) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(
-            UpstreamCapture::default(),
+            UpstreamCapture {
+                capture_body,
+                ..UpstreamCapture::default()
+            },
         )))
     }
 
     pub fn set(&self, body: String) {
         if let Ok(mut lock) = self.0.lock() {
+            if !lock.capture_body {
+                return;
+            }
             lock.body = Some(body);
         }
     }
@@ -310,6 +333,11 @@ impl UpstreamRequestBodyHolder {
     }
 
     pub fn set_value(&self, val: &serde_json::Value) {
+        if let Ok(lock) = self.0.lock() {
+            if !lock.capture_body {
+                return;
+            }
+        }
         let clean = sanitize_upstream_debug_value(val);
         if let Ok(s) = serde_json::to_string(&clean) {
             self.set(s);

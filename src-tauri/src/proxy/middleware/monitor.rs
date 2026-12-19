@@ -56,6 +56,108 @@ fn is_body_length_limit_error(err: &axum::Error) -> bool {
     false
 }
 
+#[inline]
+fn append_json_string(slot: &mut Value, suffix: &str) {
+    if let Value::String(existing) = slot {
+        existing.push_str(suffix);
+    } else {
+        *slot = Value::String(suffix.to_string());
+    }
+}
+
+const MAX_SSE_USAGE_LINE_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct SseUsageScanner {
+    buf: Vec<u8>,
+    skip_until_newline: bool,
+}
+
+impl SseUsageScanner {
+    fn feed(&mut self, chunk: &[u8], log: &mut ProxyRequestLog) {
+        for &b in chunk {
+            if b == b'\n' {
+                if !self.skip_until_newline && !self.buf.is_empty() {
+                    if self.buf.last() == Some(&b'\r') {
+                        self.buf.pop();
+                    }
+                    extract_stream_usage_from_line(&self.buf, log);
+                }
+                self.buf.clear();
+                self.skip_until_newline = false;
+            } else if !self.skip_until_newline {
+                if self.buf.len() < MAX_SSE_USAGE_LINE_BYTES {
+                    self.buf.push(b);
+                } else {
+                    self.buf.clear();
+                    self.skip_until_newline = true;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, log: &mut ProxyRequestLog) {
+        if !self.skip_until_newline && !self.buf.is_empty() {
+            if self.buf.last() == Some(&b'\r') {
+                self.buf.pop();
+            }
+            extract_stream_usage_from_line(&self.buf, log);
+        }
+        self.buf.clear();
+        self.skip_until_newline = false;
+    }
+}
+
+fn extract_stream_usage_from_line(line_bytes: &[u8], log: &mut ProxyRequestLog) {
+    let Ok(line) = std::str::from_utf8(line_bytes) else {
+        return;
+    };
+    let Some(rest) = line.strip_prefix("data:") else {
+        return;
+    };
+    let json_str = rest.trim();
+    if json_str.is_empty()
+        || json_str == "[DONE]"
+        || (!json_str.contains("\"usage\"") && !json_str.contains("\"usageMetadata\""))
+    {
+        return;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(json_str) else {
+        return;
+    };
+    if let Some(usage) = json
+        .get("usage")
+        .or_else(|| json.get("usageMetadata"))
+        .or_else(|| json.get("message").and_then(|m| m.get("usage")))
+        .or_else(|| json.get("delta").and_then(|d| d.get("usage")))
+        .or_else(|| json.get("response").and_then(|r| r.get("usage")))
+        .or_else(|| json.get("response").and_then(|r| r.get("usageMetadata")))
+    {
+        if let Some(v) = extract_input_tokens(usage) {
+            log.input_tokens = Some(v);
+        }
+        if let Some(v) = extract_output_tokens(usage) {
+            log.output_tokens = Some(v);
+        }
+        if let Some(v) = extract_cached_tokens(usage) {
+            log.cached_tokens = Some(v);
+        }
+        if let Some(v) = extract_reasoning_tokens(usage) {
+            log.reasoning_tokens = Some(v);
+        }
+        if log.input_tokens.is_none() && log.output_tokens.is_none() {
+            if let Some(v) = usage
+                .get("total_tokens")
+                .or_else(|| usage.get("totalTokenCount"))
+                .and_then(|v| v.as_u64())
+            {
+                log.output_tokens = Some(v as u32);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 async fn prepare_post_request_for_monitor(
     request: Request,
     max_body_size: usize,
@@ -64,6 +166,28 @@ async fn prepare_post_request_for_monitor(
     uri: &str,
     model: &mut Option<String>,
 ) -> Result<(Request, Option<String>), Response> {
+    let (req, captured, _) = prepare_post_request_for_monitor_with_options(
+        request,
+        max_body_size,
+        max_log_size,
+        request_content_type,
+        uri,
+        model,
+        true,
+    )
+    .await?;
+    Ok((req, captured))
+}
+
+async fn prepare_post_request_for_monitor_with_options(
+    request: Request,
+    max_body_size: usize,
+    max_log_size: usize,
+    request_content_type: &str,
+    uri: &str,
+    model: &mut Option<String>,
+    capture_body: bool,
+) -> Result<(Request, Option<String>, Option<u32>), Response> {
     if let Some(declared_len) = parse_content_length(request.headers()) {
         if declared_len > max_body_size {
             tracing::warn!(
@@ -86,20 +210,45 @@ async fn prepare_post_request_for_monitor(
         // Larger than log capture cap but within max_body_size: pass original Body through
         // without double-buffering or replacing with Body::empty().
         if declared_len > max_log_size {
-            return Ok((
-                request,
-                Some(format!(
+            let note = capture_body.then(|| {
+                format!(
                     "[Large Request Body: {} bytes, log capture skipped]",
                     declared_len
-                )),
-            ));
+                )
+            });
+            return Ok((request, note, None));
         }
     }
 
     let (parts, body) = request.into_parts();
     match axum::body::to_bytes(body, max_body_size).await {
         Ok(bytes) => {
-            let captured = if bytes.len() > max_log_size {
+            let mut estimated_input_tokens = None;
+            let captured = if !capture_body {
+                if request_content_type.starts_with("multipart/form-data") {
+                    if model.is_none() {
+                        if let Some((_, multipart_model)) =
+                            summarize_multipart_request(&bytes, request_content_type, uri)
+                        {
+                            *model = multipart_model;
+                        }
+                    }
+                } else if let Ok(s) = std::str::from_utf8(&bytes) {
+                    if model.is_none() {
+                        *model = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+                            v.get("model")
+                                .and_then(|m| m.as_str())
+                                .map(|m_str| m_str.to_string())
+                        });
+                    }
+                    let est =
+                        crate::proxy::mappers::context_manager::estimate_raw_tokens_from_payload(s);
+                    if est > 0 {
+                        estimated_input_tokens = Some(est);
+                    }
+                }
+                None
+            } else if bytes.len() > max_log_size {
                 Some(format!(
                     "[Large Request Body: {} bytes, log capture skipped]",
                     bytes.len()
@@ -130,7 +279,11 @@ async fn prepare_post_request_for_monitor(
             } else {
                 Some("[Binary Request Data]".to_string())
             };
-            Ok((Request::from_parts(parts, Body::from(bytes)), captured))
+            Ok((
+                Request::from_parts(parts, Body::from(bytes)),
+                captured,
+                estimated_input_tokens,
+            ))
         }
         Err(err) => {
             if is_body_length_limit_error(&err) {
@@ -1117,7 +1270,7 @@ pub async fn monitor_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let _logging_enabled = state.monitor.is_enabled();
+    let logging_enabled = state.monitor.is_enabled();
 
     let method = request.method().to_string();
     let path = request.uri().path();
@@ -1199,14 +1352,15 @@ pub async fn monitor_middleware(
     // 必须在处理 request body 之前提取，因为 into_parts() 后需要保留这个值
     let user_token_identity = request.extensions().get::<UserTokenIdentity>().cloned();
 
-    let (request, request_body_str) = if method == "POST" {
-        match prepare_post_request_for_monitor(
+    let (request, request_body_str, fallback_estimated_input_tokens) = if method == "POST" {
+        match prepare_post_request_for_monitor_with_options(
             request,
             crate::proxy::server::resolve_max_body_size(),
             MAX_REQUEST_LOG_SIZE,
             &request_content_type,
             &uri,
             &mut model,
+            logging_enabled,
         )
         .await
         {
@@ -1214,10 +1368,10 @@ pub async fn monitor_middleware(
             Err(err_response) => return err_response,
         }
     } else {
-        (request, None)
+        (request, None, None)
     };
 
-    let upstream_holder = UpstreamRequestBodyHolder::new();
+    let upstream_holder = UpstreamRequestBodyHolder::with_capture_body(logging_enabled);
     let mut request = request;
     request.extensions_mut().insert(upstream_holder.clone());
 
@@ -1361,7 +1515,9 @@ pub async fn monitor_middleware(
 
         tokio::spawn(async move {
             let stream_start = std::time::Instant::now();
+            let capture_stream_body = logging_enabled || monitor.is_enabled();
             let mut all_stream_data = Vec::new();
+            let mut usage_scanner = SseUsageScanner::default();
             let mut total_stream_bytes: usize = 0;
             let mut stream_capture_truncated = false;
             let mut last_few_bytes = Vec::new();
@@ -1374,14 +1530,18 @@ pub async fn monitor_middleware(
                             Some(start_instant.elapsed().as_secs_f64() * 1000.0);
                     }
                     total_stream_bytes = total_stream_bytes.saturating_add(chunk.len());
-                    if !stream_capture_truncated {
-                        if all_stream_data.len().saturating_add(chunk.len())
-                            <= MAX_STREAM_CAPTURE_BYTES
-                        {
-                            all_stream_data.extend_from_slice(&chunk);
-                        } else {
-                            stream_capture_truncated = true;
+                    if capture_stream_body {
+                        if !stream_capture_truncated {
+                            if all_stream_data.len().saturating_add(chunk.len())
+                                <= MAX_STREAM_CAPTURE_BYTES
+                            {
+                                all_stream_data.extend_from_slice(&chunk);
+                            } else {
+                                stream_capture_truncated = true;
+                            }
                         }
+                    } else {
+                        usage_scanner.feed(&chunk, &mut log);
                     }
 
                     if chunk.len() > 8192 {
@@ -1402,6 +1562,9 @@ pub async fn monitor_middleware(
                 }
             }
             drop(stream);
+            if !capture_stream_body {
+                usage_scanner.finish(&mut log);
+            }
 
             let stream_ms = stream_start.elapsed().as_micros() as f64 / 1000.0;
             let total_ms = start_instant.elapsed().as_micros() as f64 / 1000.0;
@@ -1492,7 +1655,8 @@ pub async fn monitor_middleware(
             );
             log.response_headers = serde_json::to_string(&Value::Object(headers_map.clone())).ok();
 
-            // Parse and consolidate stream data into readable format
+            // Parse and consolidate stream data into readable format only when logging capture is enabled
+            if capture_stream_body {
             if let Ok(full_response) = std::str::from_utf8(&all_stream_data) {
                 let mut thinking_content = String::new();
                 let mut response_content = String::new();
@@ -1569,15 +1733,10 @@ pub async fn monitor_middleware(
                                                         .get("arguments")
                                                         .and_then(|v| v.as_str())
                                                     {
-                                                        let old_args = current_tc["function"]
-                                                            ["arguments"]
-                                                            .as_str()
-                                                            .unwrap_or("");
-                                                        current_tc["function"]["arguments"] =
-                                                            Value::String(format!(
-                                                                "{}{}",
-                                                                old_args, args
-                                                            ));
+                                                        append_json_string(
+                                                            &mut current_tc["function"]["arguments"],
+                                                            args,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1718,11 +1877,10 @@ pub async fn monitor_middleware(
 
                                     if let Some(delta_str) = delta_json {
                                         if idx < tool_calls.len() && !tool_calls[idx].is_null() {
-                                            let old_args = tool_calls[idx]["function"]["arguments"]
-                                                .as_str()
-                                                .unwrap_or("");
-                                            tool_calls[idx]["function"]["arguments"] =
-                                                Value::String(format!("{}{}", old_args, delta_str));
+                                            append_json_string(
+                                                &mut tool_calls[idx]["function"]["arguments"],
+                                                delta_str,
+                                            );
                                         }
                                     }
                                     // Legacy/Native thinking block
@@ -1789,10 +1947,10 @@ pub async fn monitor_middleware(
                             Some("response.function_call_arguments.delta") => {
                                 if let Some(delta) = json.get("delta").and_then(|v| v.as_str()) {
                                     if let Some(last_tc) = tool_calls.last_mut() {
-                                        let old_args =
-                                            last_tc["function"]["arguments"].as_str().unwrap_or("");
-                                        last_tc["function"]["arguments"] =
-                                            Value::String(format!("{}{}", old_args, delta));
+                                        append_json_string(
+                                            &mut last_tc["function"]["arguments"],
+                                            delta,
+                                        );
                                     }
                                 }
                             }
@@ -2027,6 +2185,7 @@ pub async fn monitor_middleware(
                     total_stream_bytes
                 ));
             }
+            }
             // Release captured SSE buffer immediately before downstream async logging (Issue #4054)
             drop(all_stream_data);
 
@@ -2065,16 +2224,17 @@ pub async fn monitor_middleware(
 
             // Fallback input token estimation prefers the transit (upstream) body
             if log.input_tokens.is_none() {
-                let estimated = log
-                    .upstream_request_body
-                    .as_ref()
-                    .or(log.request_body.as_ref())
-                    .map(|body| {
-                        crate::proxy::mappers::context_manager::estimate_raw_tokens_from_payload(
-                            body,
-                        )
-                    })
-                    .unwrap_or(0);
+                let estimated = fallback_estimated_input_tokens.unwrap_or_else(|| {
+                    log.upstream_request_body
+                        .as_ref()
+                        .or(log.request_body.as_ref())
+                        .map(|body| {
+                            crate::proxy::mappers::context_manager::estimate_raw_tokens_from_payload(
+                                body,
+                            )
+                        })
+                        .unwrap_or(0)
+                });
                 if estimated > 0 {
                     log.input_tokens = Some(estimated);
                 }
@@ -2123,8 +2283,10 @@ pub async fn monitor_middleware(
         let (parts, body) = response.into_parts();
         match axum::body::to_bytes(body, MAX_RESPONSE_LOG_SIZE).await {
             Ok(bytes) => {
+                let need_response_body = logging_enabled || monitor.is_enabled() || log.status >= 400;
                 if let Ok(s) = std::str::from_utf8(&bytes) {
-                    if let Ok(json) = serde_json::from_str::<Value>(&s) {
+                    let parsed_json = serde_json::from_str::<Value>(s).ok();
+                    if let Some(json) = parsed_json.as_ref() {
                         // 支持 OpenAI "usage" 或 Gemini "usageMetadata"
                         if let Some(usage) = json
                             .get("usage")
@@ -2149,31 +2311,33 @@ pub async fn monitor_middleware(
                             }
                         }
                     }
-                    if is_image_route {
-                        log.response_body = serde_json::from_str::<Value>(&s)
-                            .ok()
-                            .and_then(|json| summarize_image_json_response(&json))
-                            .or_else(|| Some(s.to_string()));
-                    } else if let Ok(json) = serde_json::from_str::<Value>(&s) {
-                        // 🌟 非流式响应入库统一转换为满血简要版 (包含网关权威签名回填与防雪崩确定性 Tool ID)
-                        if let Some(canonical) = consolidate_non_streaming_response(
-                            &json,
-                            &log,
-                            &headers_map,
-                            upstream_attempts.clone(),
-                        ) {
-                            log.response_body = serde_json::to_string_pretty(&canonical)
-                                .ok()
+                    if need_response_body {
+                        if is_image_route {
+                            log.response_body = parsed_json
+                                .as_ref()
+                                .and_then(summarize_image_json_response)
                                 .or_else(|| Some(s.to_string()));
+                        } else if let Some(json) = parsed_json.as_ref() {
+                            // 🌟 非流式响应入库统一转换为满血简要版 (包含网关权威签名回填与防雪崩确定性 Tool ID)
+                            if let Some(canonical) = consolidate_non_streaming_response(
+                                json,
+                                &log,
+                                &headers_map,
+                                upstream_attempts.clone(),
+                            ) {
+                                log.response_body = serde_json::to_string_pretty(&canonical)
+                                    .ok()
+                                    .or_else(|| Some(s.to_string()));
+                            } else {
+                                log.response_body = serde_json::to_string_pretty(json)
+                                    .ok()
+                                    .or_else(|| Some(s.to_string()));
+                            }
                         } else {
-                            log.response_body = serde_json::to_string_pretty(&json)
-                                .ok()
-                                .or_else(|| Some(s.to_string()));
+                            log.response_body = Some(s.to_string());
                         }
-                    } else {
-                        log.response_body = Some(s.to_string());
                     }
-                } else {
+                } else if need_response_body {
                     log.response_body = Some("[Binary Response Data]".to_string());
                 }
 
@@ -2183,14 +2347,15 @@ pub async fn monitor_middleware(
 
                 // Fallback input token estimation prefers the transit (upstream) body
                 if log.input_tokens.is_none() {
-                    let estimated = log
-                        .upstream_request_body
-                        .as_ref()
-                        .or(log.request_body.as_ref())
-                        .map(|body| {
-                            crate::proxy::mappers::context_manager::estimate_raw_tokens_from_payload(body)
-                        })
-                        .unwrap_or(0);
+                    let estimated = fallback_estimated_input_tokens.unwrap_or_else(|| {
+                        log.upstream_request_body
+                            .as_ref()
+                            .or(log.request_body.as_ref())
+                            .map(|body| {
+                                crate::proxy::mappers::context_manager::estimate_raw_tokens_from_payload(body)
+                            })
+                            .unwrap_or(0)
+                    });
                     if estimated > 0 {
                         log.input_tokens = Some(estimated);
                     }

@@ -10,6 +10,41 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const SESSION_TTL_SECS: u64 = 3600; // 1小时过期
+const MAX_SESSIONS: usize = 512;
+const MAX_CHAIN_DEPTH: usize = 64;
+const MAX_STORE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+
+fn estimate_value_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(s) => s.len() + 24,
+        Value::Array(arr) => 24 + arr.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Object(map) => {
+            32 + map
+                .iter()
+                .map(|(k, v)| k.len() + 24 + estimate_value_bytes(v))
+                .sum::<usize>()
+        }
+    }
+}
+
+fn estimate_node_bytes(
+    input_delta: &[Value],
+    response_output: &[Value],
+    instructions: &str,
+    model: &str,
+    routing_session_id: &str,
+) -> usize {
+    128 + instructions.len()
+        + model.len()
+        + routing_session_id.len()
+        + input_delta.iter().map(estimate_value_bytes).sum::<usize>()
+        + response_output
+            .iter()
+            .map(estimate_value_bytes)
+            .sum::<usize>()
+}
 
 #[derive(Debug, Clone)]
 pub struct HttpSessionEntry {
@@ -26,6 +61,8 @@ pub struct HttpSessionEntry {
 #[derive(Debug)]
 struct SessionNode {
     parent: Option<Arc<SessionNode>>,
+    depth: usize,
+    approx_bytes: usize,
     input_delta: Vec<Value>,
     response_output: Vec<Value>,
     instructions: String,
@@ -96,12 +133,35 @@ impl HttpSessionStore {
         routing_session_id: Option<String>,
     ) {
         let routing_session_id = routing_session_id.unwrap_or_else(|| response_id.clone());
+        let parent_node = parent.map(|p| p.0);
+        let (effective_parent, effective_input, depth) = match parent_node {
+            Some(p) if p.depth + 1 > MAX_CHAIN_DEPTH => {
+                // Truncate ancestor chain to prevent unbounded Arc<SessionNode> retention.
+                let mut flattened = materialize_history_bounded(&p, MAX_CHAIN_DEPTH.saturating_sub(1));
+                flattened.extend(input_delta);
+                (None, flattened, 1)
+            }
+            Some(p) => {
+                let d = p.depth + 1;
+                (Some(p), input_delta, d)
+            }
+            None => (None, input_delta, 1),
+        };
+        let approx_bytes = estimate_node_bytes(
+            &effective_input,
+            &response_output,
+            &instructions,
+            &model,
+            &routing_session_id,
+        );
         self.sessions.insert(
             response_id,
             StoredSession {
                 node: Arc::new(SessionNode {
-                    parent: parent.map(|parent| parent.0),
-                    input_delta,
+                    parent: effective_parent,
+                    depth,
+                    approx_bytes,
+                    input_delta: effective_input,
                     response_output,
                     instructions,
                     model,
@@ -110,22 +170,62 @@ impl HttpSessionStore {
                 last_accessed: Instant::now(),
             },
         );
-        // 顺便淘汰过期 session（惰性清理）
-        self.evict_expired();
+        // 顺便淘汰过期和超限 session
+        self.evict_expired_and_enforce_limits();
     }
 
-    fn evict_expired(&mut self) {
+    fn total_unique_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for stored in self.sessions.values() {
+            let mut cur = Some(stored.node.clone());
+            while let Some(node) = cur {
+                let ptr = Arc::as_ptr(&node) as usize;
+                if !seen.insert(ptr) {
+                    break;
+                }
+                total = total.saturating_add(node.approx_bytes);
+                cur = node.parent.clone();
+            }
+        }
+        total
+    }
+
+    fn evict_expired_and_enforce_limits(&mut self) {
         let ttl = Duration::from_secs(SESSION_TTL_SECS);
         self.sessions
             .retain(|_, stored| stored.last_accessed.elapsed() < ttl);
+
+        while self.sessions.len() > MAX_SESSIONS
+            || (self.sessions.len() > 1 && self.total_unique_bytes() > MAX_STORE_BYTES)
+        {
+            let oldest_key = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, stored)| stored.last_accessed)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    self.sessions.remove(&k);
+                }
+                None => break,
+            }
+        }
+
+        if self.sessions.capacity() > 1024 && self.sessions.len() < self.sessions.capacity() / 4 {
+            self.sessions.shrink_to_fit();
+        }
     }
 }
 
-fn materialize_history(node: &Arc<SessionNode>) -> Vec<Value> {
+fn materialize_history_bounded(node: &Arc<SessionNode>, max_nodes: usize) -> Vec<Value> {
     let mut chain = Vec::new();
     let mut current = Some(node.clone());
     while let Some(node) = current {
         chain.push(node.clone());
+        if chain.len() >= max_nodes {
+            break;
+        }
         current = node.parent.clone();
     }
 
@@ -139,6 +239,10 @@ fn materialize_history(node: &Arc<SessionNode>) -> Vec<Value> {
         history.extend(node.response_output.iter().cloned());
     }
     history
+}
+
+fn materialize_history(node: &Arc<SessionNode>) -> Vec<Value> {
+    materialize_history_bounded(node, MAX_CHAIN_DEPTH)
 }
 
 static STORE: OnceLock<Mutex<HttpSessionStore>> = OnceLock::new();
