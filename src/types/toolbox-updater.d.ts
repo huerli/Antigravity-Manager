@@ -36,6 +36,7 @@ export interface ToolboxUpdaterDialogInstance {
 
 export interface ToolboxUpdaterDialogOptions {
   appName?: string;
+  trigger?: HTMLButtonElement | null;
   currentVersion?: string;
   externalMode?: boolean;
   check?: () => Promise<ToolboxUpdaterCheckResult | void>;
@@ -52,6 +53,7 @@ export interface ToolboxUpdaterDialogOptions {
   installHint?: string;
   autoCheck?: {
     checked?: boolean;
+    read?: () => Promise<boolean>;
     label?: string;
     onChange?: (enabled: boolean) => Promise<void>;
   };

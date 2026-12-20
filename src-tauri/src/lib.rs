@@ -943,6 +943,13 @@ pub fn run() {
                                     .unwrap_or(());
                             }
                         }
+                    } else if window.label() == "main" {
+                        // The hidden mini window keeps the event loop alive without a tray.
+                        // Request a full exit so RunEvent::Exit also stops transfers and services.
+                        api.prevent_close();
+                        #[cfg(target_os = "linux")]
+                        linux_display_guard::mark_user_initiated_exit();
+                        window.app_handle().exit(0);
                     }
                 }
                 _ => {}

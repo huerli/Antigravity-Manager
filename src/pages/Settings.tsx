@@ -199,12 +199,21 @@ function Settings() {
             .then(path => setDataDirPath(normalizeDataDirDisplay(path)))
             .catch(err => console.error('Failed to get data dir:', err));
 
-        // 加载更新设置
+        // 更新偏好独立存储，弹窗写入的新值优先于较早发起的查询。
+        let disposed = false;
+        let changedAutoCheck: boolean | undefined;
+        const onAutoCheckChange = (event: Event) => {
+            const enabled = (event as CustomEvent<boolean>).detail;
+            changedAutoCheck = enabled;
+            setFormData(prev => ({ ...prev, auto_check_update: enabled }));
+        };
+        window.addEventListener('app-auto-check-change', onAutoCheckChange);
         invoke<{ auto_check: boolean; last_check_time: number; check_interval_hours: number; update_channel?: 'stable' | 'beta' }>('get_update_settings')
             .then(settings => {
+                if (disposed) return;
                 setFormData(prev => ({
                     ...prev,
-                    auto_check_update: settings.auto_check,
+                    auto_check_update: changedAutoCheck ?? settings.auto_check,
                     update_check_interval: settings.check_interval_hours,
                     update_channel: settings.update_channel || (appVersion.includes('-') ? 'beta' : 'stable'),
                 }));
@@ -225,11 +234,20 @@ function Settings() {
             });
         }
 
+        return () => {
+            disposed = true;
+            window.removeEventListener('app-auto-check-change', onAutoCheckChange);
+        };
     }, [loadConfig]);
 
     useEffect(() => {
         if (config) {
-            setFormData(config);
+            setFormData(prev => ({
+                ...config,
+                auto_check_update: prev.auto_check_update,
+                update_check_interval: prev.update_check_interval,
+                update_channel: prev.update_channel,
+            }));
         }
     }, [config]);
 
@@ -816,12 +834,9 @@ function Settings() {
                                                 const enabled = e.target.checked;
                                                 try {
                                                     await invoke('save_update_settings', {
-                                                        settings: {
-                                                            auto_check: enabled,
-                                                            check_interval_hours: formData.update_check_interval ?? 24
-                                                        }
+                                                        settings: { auto_check: enabled }
                                                     });
-                                                    setFormData({ ...formData, auto_check_update: enabled });
+                                                    window.dispatchEvent(new CustomEvent('app-auto-check-change', { detail: enabled }));
                                                     showToast(enabled ? t('settings.general.auto_check_update_enabled') : t('settings.general.auto_check_update_disabled'), 'success');
                                                 } catch (error) {
                                                     showToast(`${t('common.error')}: ${error}`, 'error');
@@ -846,10 +861,7 @@ function Settings() {
                                             onBlur={async () => {
                                                 try {
                                                     await invoke('save_update_settings', {
-                                                        settings: {
-                                                            auto_check: formData.auto_check_update ?? true,
-                                                            check_interval_hours: formData.update_check_interval ?? 24
-                                                        }
+                                                        settings: { check_interval_hours: formData.update_check_interval ?? 24 }
                                                     });
                                                     showToast(t('settings.general.update_check_interval_saved'), 'success');
                                                 } catch (error) {

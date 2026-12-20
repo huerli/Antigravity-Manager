@@ -5,6 +5,7 @@ import { useConfigStore } from '../../stores/useConfigStore';
 import { cn } from '../../utils/cn';
 import { isTauri, isLinux, isMac } from '../../utils/env';
 import { NavLogo } from './NavLogo';
+import { UpdateNotification } from '../UpdateNotification';
 import { NavMenu } from './NavMenu';
 import { NavSettings } from './NavSettings';
 import type { NavItem } from './constants';
@@ -121,6 +122,7 @@ function Navbar() {
                     </div>
 
                     {/* 设置按钮 - 自己处理响应式 */}
+                    {isTauri() && <UpdateNotification />}
                     <NavSettings
                         theme={(config?.theme as 'light' | 'dark') || 'light'}
                         currentLanguage={config?.language || 'en'}

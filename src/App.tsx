@@ -12,7 +12,6 @@ import ThemeManager from './components/common/ThemeManager';
 import ZoomManager from './components/common/ZoomManager';
 import UserToken from './pages/UserToken';
 import { ApiKeyFun } from './pages/ApiKeyFun';
-import { UpdateNotification } from './components/UpdateNotification';
 import SuggestionDeleteThinkingModal from './components/common/SuggestionDeleteThinkingModal';
 import DebugConsole from './components/debug/DebugConsole';
 import { useEffect } from 'react';
@@ -357,7 +356,6 @@ function App() {
         <ZoomManager />
         <DebugConsole />
         <SuggestionDeleteThinkingModal />
-        {isTauri() && <UpdateNotification />}
         <RouterProvider router={router} />
       </AdminAuthGuard>
     </MotionConfig>

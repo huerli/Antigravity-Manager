@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
@@ -19,6 +19,7 @@ interface StoredUpdateSettings {
 }
 
 export const UpdateNotification: React.FC = () => {
+  const triggerRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!isTauri() || !window.ToolboxUpdaterDialog) {
       return;
@@ -40,10 +41,9 @@ export const UpdateNotification: React.FC = () => {
       ]);
       if (disposed || !window.ToolboxUpdaterDialog) return;
 
-      let checkIntervalHours = settings.check_interval_hours || 24;
-
       instance = window.ToolboxUpdaterDialog.create({
         appName: 'Antigravity Tools',
+        trigger: triggerRef.current,
         currentVersion,
         installHint: '安装将停止本地代理与 AGY 调度任务并退出或重启应用，请先保存进行中的工作。',
         check: async () => {
@@ -77,14 +77,13 @@ export const UpdateNotification: React.FC = () => {
         },
         autoCheck: {
           checked: settings.auto_check,
+          read: async () => (await invoke<StoredUpdateSettings>('get_update_settings')).auto_check,
           label: '启动时自动检查更新',
           onChange: async (enabled) => {
             await invoke('save_update_settings', {
-              settings: {
-                auto_check: enabled,
-                check_interval_hours: checkIntervalHours,
-              },
+              settings: { auto_check: enabled },
             });
+            window.dispatchEvent(new CustomEvent('app-auto-check-change', { detail: enabled }));
           },
         },
       });
@@ -105,19 +104,8 @@ export const UpdateNotification: React.FC = () => {
         try {
           const shouldCheck = await invoke<boolean>('should_check_updates');
           if (!shouldCheck || disposed || !instance) return;
-          const latestSettings = await invoke<StoredUpdateSettings>('get_update_settings').catch(() => null);
-          if (latestSettings?.check_interval_hours) {
-            checkIntervalHours = latestSettings.check_interval_hours;
-          }
-          const info = await invoke<ToolboxUpdaterCheckResult>('toolbox_check_update');
-          void invoke('update_last_check_time').catch(() => {});
-          if (disposed || !instance) return;
-          if (info?.status === 'available') {
-            instance.applyExternalState({
-              ...info,
-              autoCheck: latestSettings?.auto_check ?? settings.auto_check,
-            });
-            instance.open({ skipCheck: true });
+          if (!disposed && instance?.getState().status === 'idle') {
+            await instance.check();
           }
         } catch (err) {
           console.warn('[Updater] Silent startup update check failed:', err);
@@ -138,5 +126,5 @@ export const UpdateNotification: React.FC = () => {
     };
   }, []);
 
-  return null;
+  return <button type="button" ref={triggerRef} className="tbu-update-entry shrink-0 rounded-lg px-2 py-1.5 text-xs" hidden />;
 };
