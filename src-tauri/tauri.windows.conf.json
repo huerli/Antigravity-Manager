@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "windows": {
+      "wix": {
+        "template": "../../shared/windows/msi.wxs"
+      }
+    }
+  }
+}
