@@ -98,31 +98,28 @@ a {
   text-decoration: none;
 }
 
-/* ==================== 滚动条体系极简美化 (Issue #3768) ==================== */
-/* 
- * 1. 4px 极细微轮廓，不占内容空间
- * 2. 默认不滚动时 100% 透明隐藏（不遮挡视线、不碍眼）
- * 3. 仅在滚动发生时 (data-scrolling="true") 平滑淡入，停止滚动 1s 后平滑淡出
- * 4. 鼠标直接触碰或拖拽滑块时高亮显示
+/* ==================== 统一非悬浮轻量滚动条 ==================== */
+/*
+ * 1. 10px 独立占位滚道（不悬浮遮挡右侧按钮或边框），常态 4px 视觉细胶囊
+ * 2. 避免裸写 scrollbar-width: thin 导致 WebKitGTK 2.52 / Chromium 121+ 回退为原生悬浮滚动条
+ * 3. 常态柔和可见，悬停容器或滚动时加宽提亮，指向/拖动滑块清晰高亮，适配浅/深色主题
  */
 
-* {
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(100, 116, 139, 0.42) transparent;
+  }
+
+  .dark * {
+    scrollbar-color: rgba(148, 163, 184, 0.36) transparent;
+  }
 }
 
-*[data-scrolling="true"] {
-  scrollbar-color: rgba(148, 163, 184, 0.45) transparent;
-}
-
-.dark *[data-scrolling="true"] {
-  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
-}
-
-/* 全局统一接管 WebKit 滚动条（4px 极细胶囊） */
+/* 全局统一接管 WebKit 滚动条（10px 独立非悬浮热区 + 圆角细胶囊） */
 *::-webkit-scrollbar {
-  width: 4px;
-  height: 4px;
+  width: 10px;
+  height: 10px;
   background-color: transparent;
 }
 
@@ -134,31 +131,41 @@ a {
   background: transparent !important;
 }
 
-/* 常态（不滚动、未触碰）：完全透明，默认不显示 */
 *::-webkit-scrollbar-thumb {
-  background-color: transparent;
+  background-color: rgba(100, 116, 139, 0.30);
   border-radius: 9999px;
-  transition: background-color 0.3s ease;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  transition: background-color 0.2s ease;
 }
 
-/* 仅在滚动时显示滑块 (通过全局 capture scroll 事件注入 data-scrolling) */
+.dark *::-webkit-scrollbar-thumb {
+  background-color: rgba(148, 163, 184, 0.28);
+}
+
+*:hover::-webkit-scrollbar-thumb,
 *[data-scrolling="true"]::-webkit-scrollbar-thumb {
-  background-color: rgba(148, 163, 184, 0.45);
+  background-color: rgba(100, 116, 139, 0.52);
+  border-width: 2px;
 }
 
+.dark *:hover::-webkit-scrollbar-thumb,
 .dark *[data-scrolling="true"]::-webkit-scrollbar-thumb {
-  background-color: rgba(255, 255, 255, 0.22);
+  background-color: rgba(148, 163, 184, 0.48);
+  border-width: 2px;
 }
 
 /* 鼠标直接悬停在滑块或拖拽滑块时高亮 */
 *::-webkit-scrollbar-thumb:hover,
 *::-webkit-scrollbar-thumb:active {
-  background-color: rgba(100, 116, 139, 0.8) !important;
+  background-color: rgba(71, 85, 105, 0.82) !important;
+  border-width: 2px;
 }
 
 .dark *::-webkit-scrollbar-thumb:hover,
 .dark *::-webkit-scrollbar-thumb:active {
-  background-color: rgba(255, 255, 255, 0.5) !important;
+  background-color: rgba(203, 213, 225, 0.68) !important;
+  border-width: 2px;
 }
 
 /* 纯粹隐藏滚动条实用类 */
