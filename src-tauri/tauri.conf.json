@@ -41,8 +41,10 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "resources": {
-      "resources/WebView2Loader.dll": "WebView2Loader.dll"
+    "linux": {
+      "deb": {
+        "desktopTemplate": "resources/antigravity-tools.desktop"
+      }
     },
     "windows": {
       "nsis": {

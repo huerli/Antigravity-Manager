@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+Exec=/usr/bin/{{exec}}
+StartupWMClass=antigravity-tools
+Icon={{icon}}
+Terminal=false
+Categories=Utility;

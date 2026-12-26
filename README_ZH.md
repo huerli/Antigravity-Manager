@@ -4,7 +4,11 @@
 
 本分支的桌面版保留 **仪表盘、账号管理、AGY 任务、流量日志、Token 统计、设置** 六个入口。点击仪表盘上的异常账号可直接筛选，切换账号前会显示目标客户端和账号。托盘只恢复主窗口，轻量模式下关闭窗口会释放 WebView。
 
-下方旧版截图和接入示例中提到的 API 反代、中转站、用户 Token、IP 管理和 Mini 悬浮窗已从桌面界面移除。已有服务端配置继续保留。独立网关的启动参数可通过 `antigravity-server --help` 查看。
+下方旧版截图和接入示例中提到的 API 反代、中转站、用户 Token、IP 管理和 Mini 悬浮窗已从桌面界面移除。已有服务端配置继续保留。
+
+桌面安装包只安装 `antigravity-tools`，日常使用无需独立服务端。Linux 通过发布工作台或 `npm run tauri -- build --bundles deb` 打包时，使用 `dpkg-deb` 生成 XZ 压缩的 DEB。菜单直接启动 `/usr/bin/antigravity-tools`。若终端仍启动旧版，可用 `type -a antigravity-tools` 检查命令路径。
+
+**独立部署**。如果已有脚本或系统服务调用桌面包附带的 `antigravity-server`，请在升级前安装独立服务端并更新启动路径。在 `tool_box` 工作区的本项目目录执行 `npm ci`、`npm run build`、`npm run build:server`，将 `src-tauri/target/release/antigravity-server`（Windows 带 `.exe`）与 `dist/` 放入单独的部署目录。运行 `antigravity-server --help` 查看选项。
 
 安装本分支构建的桌面版和官方 AGY CLI，打开 **AGY 任务 → 配置**。选择可信工作目录，登录后启用调度。已有 Orca 或 Codex 的 `agy-local` 接入可以继续使用，API 反代保持关闭。
 

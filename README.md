@@ -4,7 +4,11 @@
 
 The desktop sidebar on this branch has six entries. Use **Dashboard**, **Accounts**, **AGY Tasks**, **Traffic logs**, **Token Stats** and **Settings**. Select the warning on the dashboard to review affected accounts. The switch dialog shows the target client and account before you confirm. The tray restores the main window. In lightweight mode, closing it releases the WebView.
 
-Older screenshots and examples below may refer to the API proxy, relay, user token and IP management pages or the Mini window. These controls have been removed from the desktop interface. Existing server settings are preserved. Run `antigravity-server --help` for the standalone gateway options.
+Older screenshots and examples below may refer to the API proxy, relay, user token and IP management pages or the Mini window. These controls have been removed from the desktop interface. Existing server settings are preserved.
+
+The desktop installer ships only the `antigravity-tools` executable. The desktop app works without a standalone server. On Linux the release publisher and `npm run tauri -- build --bundles deb` use `dpkg-deb` to produce an XZ-compressed DEB. The application menu launches `/usr/bin/antigravity-tools`. If a terminal still starts an older version, check `type -a antigravity-tools`.
+
+**Standalone deployments**. Before upgrading, migrate any service or script that uses the desktop package's old `antigravity-server` to a separate installation and update its executable path. In this project's directory inside the `tool_box` workspace, run `npm ci`, `npm run build` and `npm run build:server`. Deploy `src-tauri/target/release/antigravity-server` (with `.exe` on Windows) alongside `dist/` in a dedicated directory. Run `antigravity-server --help` for options.
 
 Install a build of this branch and the official AGY CLI. Open **AGY Tasks**, choose a trusted workspace in settings, and enable scheduling after signing in. The API proxy can stay off. An existing Orca or Codex `agy-local` registration works in both modes.
 

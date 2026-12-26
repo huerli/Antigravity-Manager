@@ -1,5 +1,8 @@
 {
   "bundle": {
+    "resources": {
+      "resources/WebView2Loader.dll": "WebView2Loader.dll"
+    },
     "windows": {
       "wix": {
         "template": "../../shared/windows/msi.wxs"

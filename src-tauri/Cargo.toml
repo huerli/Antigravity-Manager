@@ -23,6 +23,7 @@ path = "src/main.rs"
 [[bin]]
 name = "antigravity-server"
 path = "src/bin/server.rs"
+required-features = ["headless"]
 
 [build-dependencies]
 tauri-build = { version = "^2.2.5", features = [] }
@@ -99,10 +100,15 @@ tauri-plugin-window-state = "2"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# Keep the standalone server out of Tauri's default desktop bundle.
+headless = []
 
 [dev-dependencies]
 tempfile = "3.10"
 tokio = { version = "1", features = ["test-util"] }
+
+[profile.release]
+strip = "symbols"
 
 [profile.release-fast]
 inherits = "release"
