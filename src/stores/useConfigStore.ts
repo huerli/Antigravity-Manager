@@ -2,20 +2,7 @@ import { create } from 'zustand';
 import { AppConfig } from '../types/config';
 import * as configService from '../services/configService';
 import { ConfigCoordinator } from '../services/configCoordinator';
-
-// 规范化语言编码 (兼容方言与区域代码别名)
-export function normalizeLanguageCode(code: string): string {
-    if (!code) return 'en';
-    if (code === 'zh-CN' || code === 'zh-Hans') return 'zh';
-    if (code.startsWith('zh-TW') || code.startsWith('zh-HK') || code.startsWith('zh-Hant')) return 'zh-TW';
-    if (code === 'ms' || code.startsWith('ms-')) return 'my';
-
-    // 泛化支持如 en-US -> en, ja-JP -> ja, pt-BR -> pt 等常见 BCP 47 代码
-    const primary = code.split(/[-_]/)[0].toLowerCase();
-    const supported = ['en', 'zh', 'ja', 'tr', 'vi', 'pt', 'ko', 'ru', 'ar', 'es', 'my'];
-    if (supported.includes(primary)) return primary;
-    return code;
-}
+import { normalizeLanguageCode } from '../i18n';
 
 const coordinator = new ConfigCoordinator(
     {
@@ -30,7 +17,7 @@ const coordinator = new ConfigCoordinator(
             return saved;
         },
     },
-    config => useConfigStore.setState({ config }),
+    config => useConfigStore.setState({ config: { ...config, language: normalizeLanguageCode(config.language) } }),
 );
 
 interface ConfigState {

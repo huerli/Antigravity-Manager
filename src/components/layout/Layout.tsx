@@ -3,7 +3,6 @@ import { useTranslation } from 'react-i18next';
 import { useEffect, useRef } from 'react';
 import {
     LayoutDashboard,
-    Users,
     Terminal,
     Activity,
     ChartColumn,
@@ -22,7 +21,6 @@ import { UpdateNotification } from '../UpdateNotification';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { useLayoutStore } from '../../stores/useLayoutStore';
-import { isAccountAbnormal } from '../../utils/accountStatus';
 import { isMac, isTauri } from '../../utils/env';
 import { usePedalModeStore } from '../../stores/usePedalModeStore';
 import { PedalBanner } from '../pedal/PedalBanner';
@@ -33,8 +31,7 @@ function Sidebar({ close }: { close?: () => void }) {
     const navigate = useNavigate();
     const { narrow, setNarrow } = useLayoutStore();
     const updateTheme = useConfigStore((s) => s.updateTheme);
-    const abnormal = useAccountStore((s) => s.accounts.some((a) => isAccountAbnormal(a)));
-    function item(path: string, label: string, Icon: LucideIcon, warning = false) {
+    function item(path: string, label: string, Icon: LucideIcon) {
         return (
             <button
                 className="ag-navitem"
@@ -48,7 +45,6 @@ function Sidebar({ close }: { close?: () => void }) {
             >
                 <Icon size={16} />
                 <span className="ag-navtext">{label}</span>
-                {warning && <i className="ag-dot ag-wait" />}
             </button>
         );
     }
@@ -64,7 +60,6 @@ function Sidebar({ close }: { close?: () => void }) {
                 <div className="ag-navgroup">
                     <div className="ag-groupname">{t('wb.workspace')}</div>
                     {item('/', t('nav.dashboard'), LayoutDashboard)}
-                    {item('/accounts', t('nav.accounts'), Users, abnormal)}
                     {isTauri() && item('/agy', t('nav.agy'), Terminal)}
                 </div>
                 <div className="ag-navgroup">

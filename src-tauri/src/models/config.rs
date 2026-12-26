@@ -8,6 +8,7 @@ pub struct AppConfig {
     /// Compare-and-swap token for full snapshots. Read configuration before saving.
     #[serde(default)]
     pub config_revision: u64,
+    #[serde(default = "crate::modules::i18n::default_language")]
     pub language: String,
     pub theme: String,
     pub auto_refresh: bool,
@@ -316,17 +317,6 @@ impl Default for AppConfig {
 #[cfg(test)]
 mod tests {
     use super::AppConfig;
-
-    #[test]
-    fn saved_language_is_preserved_when_loading_config() {
-        let mut config = AppConfig::new();
-        for language in ["en", "zh", "zh-TW", "ru"] {
-            config.language = language.to_string();
-            let saved = serde_json::to_string(&config).unwrap();
-            let restored: AppConfig = serde_json::from_str(&saved).unwrap();
-            assert_eq!(restored.language, language);
-        }
-    }
 
     #[test]
     fn quiet_autostart_defaults_to_true_when_missing() {

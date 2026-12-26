@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Lock, Key, Globe, AlertCircle, Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { isTauri } from '../../utils/env';
+import { languages } from '../../i18n';
 
 /**
  * AdminAuthGuard
@@ -109,21 +110,6 @@ export const AdminAuthGuard: React.FC<{ children: React.ReactNode }> = ({ childr
         setShowLangMenu(false);
     };
 
-    const languages = [
-        { code: 'zh', name: '简体中文' },
-        { code: 'zh-TW', name: '繁體中文' },
-        { code: 'en', name: 'English' },
-        { code: 'ja', name: '日本語' },
-        { code: 'ko', name: '한국어' },
-        { code: 'ru', name: 'Русский' },
-        { code: 'tr', name: 'Türkçe' },
-        { code: 'vi', name: 'Tiếng Việt' },
-        { code: 'pt', name: 'Português' },
-        { code: 'ar', name: 'العربية' },
-        { code: 'es', name: 'Español' },
-        { code: 'my', name: 'Bahasa Melayu' },
-    ];
-
     if (isAuthenticated) {
         return <>{children}</>;
     }
@@ -138,7 +124,7 @@ export const AdminAuthGuard: React.FC<{ children: React.ReactNode }> = ({ childr
                         className="flex items-center gap-2 px-4 py-2 bg-white dark:bg-base-100 rounded-2xl shadow-sm border border-slate-100 dark:border-white/5 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-white/5 transition-all"
                     >
                         <Globe className="w-4 h-4" />
-                        <span className="text-sm font-medium uppercase">{i18n.language.split('-')[0]}</span>
+                        <span className="text-sm font-medium uppercase">{i18n.language}</span>
                     </button>
 
                     {showLangMenu && (

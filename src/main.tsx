@@ -4,6 +4,7 @@ import App from './App';
 import './i18n'; // Import i18n config
 import "./App.css";
 import "./workbench.css";
+import "./components/accounts/accountGrid.css";
 
 import { isTauri } from "./utils/env";
 // The native command respects quiet startup and restores the main window.

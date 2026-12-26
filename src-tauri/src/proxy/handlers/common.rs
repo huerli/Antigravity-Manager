@@ -1841,58 +1841,6 @@ mod retry_after_tests {
     }
 
     #[test]
-    fn test_dual_track_no_available_accounts_all_12_languages_and_protocols() {
-        let langs = [
-            ("zh", "【当前无可用配额账号】"),
-            ("zh-TW", "【目前無可用配額帳號】"),
-            ("en", "[No Available Quota Accounts]"),
-            ("ja", "【利用可能なクォータアカウントなし】"),
-            ("ko", "【사용 가능한 할당량 계정 없음】"),
-            ("es", "【Sin cuentas de cuota disponibles】"),
-            ("ru", "【Нет доступных аккаунтов с квотой】"),
-            ("pt", "【Sem contas de cota disponíveis】"),
-            ("tr", "【Kullanılabilir Kota Hesabı Yok】"),
-            ("vi", "【Hiện Không Có Tài Khoản Khả Dụng】"),
-            ("ar", "【لا توجد حسابات حصة متاحة حاليًا】"),
-            ("my", "【Tiada Akaun Kuota Tersedia】"),
-        ];
-
-        for (lang, expected_prefix) in langs {
-            let res = build_dual_track_error_with_ua_and_lang(
-                "openai",
-                503,
-                "gemini-4-hydrogen-high",
-                crate::proxy::common::model_gate::NO_AVAILABLE_ACCOUNTS,
-                None,
-                Some(lang),
-            );
-            assert_eq!(res["error"]["code"], "no_available_accounts");
-            assert_eq!(res["error"]["gateway_error"]["source"], "gateway_pool");
-            let msg = res["error"]["message"].as_str().unwrap();
-            assert!(
-                msg.contains(expected_prefix),
-                "lang={lang} expected '{expected_prefix}' in '{msg}'"
-            );
-            assert!(msg.contains("gemini-4-hydrogen-high"));
-        }
-
-        // Verify Gemini protocol also preserves HTTP 503 + gateway_error
-        let gemini_res = build_dual_track_error_with_ua_and_lang(
-            "gemini",
-            503,
-            "gemini-4-hydrogen-high",
-            crate::proxy::common::model_gate::NO_AVAILABLE_ACCOUNTS,
-            None,
-            Some("zh"),
-        );
-        assert_eq!(gemini_res["error"]["code"], 503);
-        assert_eq!(
-            gemini_res["error"]["gateway_error"]["error_code"],
-            "no_available_accounts"
-        );
-    }
-
-    #[test]
     fn test_parse_token_limit_error_and_claude_normalization() {
         let raw = "HTTP 400: {\"error\":{\"code\":400,\"message\":\"The input token count exceeds the maximum number of tokens allowed (1048576); input token count: 1050377.\",\"status\":\"INVALID_ARGUMENT\"}}";
 

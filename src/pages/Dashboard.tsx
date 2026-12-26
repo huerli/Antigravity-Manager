@@ -1,39 +1,15 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import {
-    ArrowLeftRight,
-    ChevronRight,
-    TriangleAlert,
-    CircleHelp,
-    Layers3,
-    Monitor,
-    Terminal,
-    Sparkles,
-    Sun,
-    Users,
-} from 'lucide-react';
-import { Identity, Quota, useWorkspace } from '../components/accounts/AccountWorkspace';
+import { ChevronRight, TriangleAlert, CircleHelp, Layers3, Terminal } from 'lucide-react';
+import AccountGrid from '../components/accounts/AccountGrid';
+import { ModelIcon } from '../components/accounts/AccountCard';
+import { useWorkspace } from '../components/accounts/AccountWorkspace';
 import { Dialog, Segments } from '../components/layout/Workbench';
-import {
-    aggregate,
-    models,
-    pct,
-    recommend,
-    type Row,
-    type Period,
-    type Model,
-} from '../utils/accountOverview';
+import { aggregate, models, pct, type Period, type Model, type Row } from '../utils/accountOverview';
 import { isTauri } from '../utils/env';
 import { loadAgySnapshot, type AgySnapshot } from '../hooks/useAgyTasks';
 
-function ModelIcon({ model }: { model: Model }) {
-    return model === 'Gemini' ? (
-        <Sparkles size={16} color="var(--blue)" />
-    ) : (
-        <Sun size={16} color="var(--coral)" />
-    );
-}
 function Gauge({ pool, model, period }: { pool: Row[]; model: Model; period: Period }) {
     const { t } = useTranslation();
     const value = aggregate(pool, model, period);
@@ -161,52 +137,18 @@ function AgyStatus() {
 }
 export default function Dashboard() {
     const { t } = useTranslation();
-    const navigate = useNavigate();
-    const { rows, pool, current, choices, selector, open, header, dialog, all, client, loading, error } =
-        useWorkspace();
+    const workspace = useWorkspace();
+    const { rows, pool, filterTo, header, dialog } = workspace;
     const [help, setHelp] = useState(false);
     const [period, setPeriod] = useState<Period>(() => {
         const key = localStorage.getItem('dashboard_quota_view');
         return key === 'weekly' || key === '5h' ? key : 'weighted';
     });
-    const stamp = rows.reduce((time, r) => Math.max(time, r.account.quota?.last_updated ?? 0), 0);
     const problems = rows.length - pool.length;
-    const best = recommend(choices);
-    const suggested = Array.from(new Set(Object.values(best).filter(Boolean)));
     const markers = Math.min(rows.length, 24);
-    function line(row: Row) {
-        return (
-            <div key={row.account.id} className="ag-acctrow">
-                <Identity row={row} current={row === current} onClick={() => open('quota', row)} />
-                {models.map((model) => (
-                    <Quota key={model} model={model} row={row} recommended={best[model] === row} />
-                ))}
-                {row === current ? (
-                    <button className="ag-switch" disabled={!choices.length} onClick={() => open('pick')}>
-                        {t('wb.change')}
-                    </button>
-                ) : (
-                    <button className="ag-soft ag-switch" onClick={() => open('switch', row)}>
-                        <ArrowLeftRight size={13} />
-                        {t('wb.switch')}
-                    </button>
-                )}
-            </div>
-        );
-    }
     return (
         <div className="ag-ui ag-stage">
-            {header(
-                t('nav.dashboard'),
-                stamp
-                    ? t('wb.updated', {
-                          time: new Date(stamp * 1000).toLocaleTimeString(undefined, {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                          }),
-                      })
-                    : '',
-            )}
+            {header}
             <div className="ag-grid">
                 <section className="ag-panel">
                     <div className="ag-line ag-ptop">
@@ -254,16 +196,13 @@ export default function Dashboard() {
                                 ))}
                             </div>
                             {problems ? (
-                                <button
-                                    className="ag-warn"
-                                    onClick={() => navigate('/accounts', { state: { filter: 'abnormal' } })}
-                                >
+                                <button className="ag-warn" onClick={() => filterTo('abnormal')}>
                                     <TriangleAlert size={14} />
                                     {t('wb.problems', { count: problems })}
                                     <ChevronRight size={13} />
                                 </button>
                             ) : (
-                                <button className="ag-link" onClick={() => navigate('/accounts')}>
+                                <button className="ag-link" onClick={() => filterTo('all')}>
                                     {rows.length ? t('wb.healthy') : t('nav.accounts')}
                                     <ChevronRight size={13} />
                                 </button>
@@ -274,58 +213,7 @@ export default function Dashboard() {
                         ))}
                     </div>
                 </section>
-                <section className="ag-panel">
-                    <div className="ag-line ag-ptop ag-clienthead">
-                        <h2 className="ag-title ag-aptitle">
-                            <Monitor size={17} />
-                            {t('wb.client')}
-                        </h2>
-                        {selector}
-                    </div>
-                    {rows.length ? (
-                        <>
-                            <div className="ag-acctrow ag-labels">
-                                <span>{t('wb.currentBest')}</span>
-                                {models.map((m) => (
-                                    <span key={m} className="ag-bar">
-                                        <ModelIcon model={m} />
-                                        {m} · 5H
-                                    </span>
-                                ))}
-                                <span>{t('wb.operations')}</span>
-                            </div>
-                            {current ? (
-                                line(current)
-                            ) : (
-                                <div className="ag-entry ag-ruled">
-                                    <span className="ag-mut">
-                                        {client} {t('wb.unbound')}
-                                    </span>
-                                    <button
-                                        className="ag-soft ag-smallbtn"
-                                        disabled={!choices.length}
-                                        onClick={() => open('pick')}
-                                    >
-                                        {t('wb.pick')}
-                                    </button>
-                                </div>
-                            )}
-                            {suggested.length ? (
-                                suggested.map(line)
-                            ) : (
-                                <div className="ag-entry ag-ruled">
-                                    <span className="ag-mut">{t('wb.none')}</span>
-                                    {all}
-                                </div>
-                            )}
-                        </>
-                    ) : (
-                        <div className="ag-empty">
-                            <Users size={24} />
-                            {error || t(loading ? 'common.loading' : 'wb.empty')}
-                        </div>
-                    )}
-                </section>
+                <AccountGrid workspace={workspace} />
                 {isTauri() && <AgyStatus />}
             </div>
             {help && (

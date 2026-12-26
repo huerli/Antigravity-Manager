@@ -420,13 +420,19 @@ pub fn parse_and_migrate_config(content: &str) -> Result<(AppConfig, bool), Stri
         }
     }
 
-    let config: AppConfig = serde_json::from_value(v)
+    let mut config: AppConfig = serde_json::from_value(v)
         .map_err(|e| format!("failed_to_convert_config_after_migration: {}", e))?;
 
+    let language = crate::modules::i18n::normalize_language(&config.language);
+    if language != config.language {
+        config.language = language.to_string();
+        modified = true;
+    }
     Ok((config, modified))
 }
 
 fn save_app_config_unlocked(config: &mut AppConfig) -> Result<(), String> {
+    config.language = crate::modules::i18n::normalize_language(&config.language).to_string();
     let data_dir = get_data_dir()?;
     let config_path = data_dir.join(CONFIG_FILE);
 

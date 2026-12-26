@@ -15,6 +15,7 @@ import ClassicAutoSwitch from '../components/settings/ClassicAutoSwitch';
 import { useDebugConsole } from '../stores/useDebugConsole';
 
 import { useTranslation } from 'react-i18next';
+import { languages } from '../i18n';
 import { isTauri } from '../utils/env';
 import { emit } from '@tauri-apps/api/event';
 
@@ -512,18 +513,9 @@ function Settings() {
                                         void updateLanguage(e.target.value).catch(error => showToast(String(error), 'error'));
                                     }}
                                 >
-                                    <option value="zh">简体中文</option>
-                                    <option value="zh-TW">繁體中文</option>
-                                    <option value="en">English</option>
-                                    <option value="ja">日本語</option>
-                                    <option value="tr">Türkçe</option>
-                                    <option value="vi">Tiếng Việt</option>
-                                    <option value="pt">Português</option>
-                                    <option value="ko">한국어</option>
-                                    <option value="ru">Русский</option>
-                                    <option value="ar">العربية</option>
-                                    <option value="es">Español</option>
-                                    <option value="my">Bahasa Melayu</option>
+                                    {languages.map(({ code, name }) => (
+                                        <option key={code} value={code}>{name}</option>
+                                    ))}
                                 </select>
                             </div>
 
@@ -649,7 +641,7 @@ function Settings() {
                     {activeTab === 'account' && (
                         <div className="space-y-4 animate-in fade-in duration-500">
                             <div className="ag-ui ag-entry">
-                                <b>{t('nav.accounts')}</b><button className="ag-link" onClick={()=>navigate('/accounts')}>{t('wb.seeAll')}<ChevronRight size={14}/></button>
+                                <b>{t('nav.dashboard')}</b><button className="ag-link" onClick={()=>navigate('/')}>{t('wb.seeAll')}<ChevronRight size={14}/></button>
                             </div>
                                 <div className="pt-3 border-t border-gray-50 dark:border-base-300 flex items-center justify-between gap-4 animate-in slide-in-from-top-1 duration-200">
                                     <div className="min-w-0 flex-1">

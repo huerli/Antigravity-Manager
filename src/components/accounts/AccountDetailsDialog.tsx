@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Check, Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { openAccountLink } from '../../services/accountService';
@@ -6,41 +6,16 @@ import { useAccountStore } from '../../stores/useAccountStore';
 import { accountIssue } from '../../utils/accountIssue';
 import { models, type Allowance, type Row } from '../../utils/accountOverview';
 import { copyToClipboard } from '../../utils/clipboard';
-import { parseFlexibleDate } from '../../utils/format';
+import { formatQuotaTime } from '../../utils/format';
 import { Dialog } from '../layout/Workbench';
 import './accountDialogs.css';
-
-function localTime(input: string | number | undefined, language: string) {
-    if (!input) return;
-    const date = parseFlexibleDate(String(input));
-    if (!date || !Number.isFinite(date.getTime())) return;
-    const now = new Date();
-    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-    const relative =
-        date.toDateString() === now.toDateString()
-            ? 0
-            : date.toDateString() === tomorrow.toDateString()
-              ? 1
-              : null;
-    const day =
-        relative !== null
-            ? new Intl.RelativeTimeFormat(language, { numeric: 'auto' }).format(relative, 'day')
-            : date.toLocaleDateString(language, {
-                  month: 'short',
-                  day: 'numeric',
-                  year: now.getFullYear() === date.getFullYear() ? undefined : 'numeric',
-              });
-    return (
-        day + ' ' + date.toLocaleTimeString(language, { hour: '2-digit', minute: '2-digit', hour12: false })
-    );
-}
 
 const circumference = 2 * Math.PI * 18;
 
 function QuotaRing({ label, value }: { label: string; value: Allowance | null }) {
     const { t, i18n } = useTranslation();
     const left = value?.percentage;
-    const reset = localTime(value?.resetTime, i18n.language);
+    const reset = formatQuotaTime(value?.resetTime, i18n.language);
     return (
         <div className="ag-allowance">
             <svg viewBox="0 0 44 44" aria-hidden="true" fill="none" strokeWidth="3.8">
@@ -135,7 +110,7 @@ function AccountNotice({ row }: { row: Row }) {
     );
 }
 
-export default function AccountDetailsDialog({ row, onClose }: { row: Row; onClose: () => void }) {
+export default function AccountDetailsDialog({ row, onClose, children }: { row: Row; onClose: () => void; children: ReactNode }) {
     const { t, i18n } = useTranslation();
     const { account, abnormal } = row;
     const refresh = useAccountStore((s) => s.refreshQuota);
@@ -144,7 +119,7 @@ export default function AccountDetailsDialog({ row, onClose }: { row: Row; onClo
     const listFailed = useAccountStore((s) => s.accountListFailed);
     const failed = request?.failedAt !== undefined || listFailed;
     const hasData = models.some((model) => row[model]['5h'] || row[model].weekly);
-    const stamp = localTime(account.quota?.last_updated, i18n.language);
+    const stamp = formatQuotaTime(account.quota?.last_updated, i18n.language);
     const title = t('accounts.details.title');
     const retry = failed || !hasData;
     const status = busy
@@ -229,6 +204,7 @@ export default function AccountDetailsDialog({ row, onClose }: { row: Row; onClo
                     </div>
                 </>
             )}
+            {children}
         </Dialog>
     );
 }

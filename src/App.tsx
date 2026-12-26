@@ -2,7 +2,6 @@ import { createBrowserRouter, RouterProvider, Navigate } from 'react-router-dom'
 
 import Layout from './components/layout/Layout';
 import Dashboard from './pages/Dashboard';
-import Accounts from './pages/Accounts';
 import Settings from './pages/Settings';
 import Monitor from './pages/Monitor';
 import TokenStats from './pages/TokenStats';
@@ -11,7 +10,7 @@ import ZoomManager from './components/common/ZoomManager';
 import DebugConsole from './components/debug/DebugConsole';
 import { useEffect } from 'react';
 import { MotionConfig } from 'framer-motion';
-import { useConfigStore, normalizeLanguageCode } from './stores/useConfigStore';
+import { useConfigStore } from './stores/useConfigStore';
 import { useAccountStore } from './stores/useAccountStore';
 import { useTranslation } from 'react-i18next';
 import { listen } from '@tauri-apps/api/event';
@@ -33,7 +32,7 @@ const router = createBrowserRouter([
       },
       {
         path: 'accounts',
-        element: <Accounts />,
+        element: <Navigate to="/" replace />,
       },
       ...(isTauri() ? [{
         path: 'agy',
@@ -71,14 +70,12 @@ function App() {
   }, [loadConfig]);
 
   useEffect(() => {
-    if (!language) return;
-    const targetLang = normalizeLanguageCode(language);
-    document.documentElement.lang = targetLang;
-    document.documentElement.dir = targetLang === 'ar' ? 'rtl' : 'ltr';
-    if (targetLang !== normalizeLanguageCode(i18n.language)) {
-      void i18n.changeLanguage(targetLang);
-    }
+    if (language && language !== i18n.language) void i18n.changeLanguage(language);
   }, [language, i18n]);
+
+  useEffect(() => {
+    document.documentElement.lang = i18n.language;
+  }, [i18n.language]);
 
   // 全局滚动条微交互：仅在滚动时显示，停止滚动 1 秒后自动平滑淡出隐藏
   useEffect(() => {

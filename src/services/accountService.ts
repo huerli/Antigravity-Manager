@@ -51,7 +51,6 @@ export async function getCurrentAccount(): Promise<Account | null> {
 }
 
 export async function getActiveClientsStatus(): Promise<ActiveClientsStatus> {
-    if (!isTauri()) return {};
     const res = await invoke<ActiveClientsStatus>('get_active_clients_status');
     return res || {};
 }

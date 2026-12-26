@@ -3923,6 +3923,8 @@ pub fn reorder_accounts(account_ids: &[String]) -> Result<(), String> {
     save_account_index(&index)
 }
 
+pub(crate) const SWITCH_BUSY: &str = "Another switch operation is already in progress";
+
 /// Switch current account (Core Logic)
 pub async fn switch_account(
     account_id: &str,
@@ -3930,6 +3932,11 @@ pub async fn switch_account(
     integration: &(impl modules::integration::SystemIntegration + ?Sized),
 ) -> Result<(), String> {
     use crate::modules::oauth;
+
+    // Desktop, HTTP and background switches can write the same client state.
+    // Reject overlap instead of queuing a second restart after the first switch.
+    static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _switch = SWITCH.try_lock().map_err(|_| SWITCH_BUSY.to_string())?;
 
     let index = {
         let _lock = ACCOUNT_INDEX_LOCK
@@ -4555,6 +4562,13 @@ pub fn set_current_account_id_with_target(
 
 /// 智能探查并获取经典款、Antigravity IDE、Antigravity CLI、IDE Plugin 四大客户端当前各自生效的账号状态
 pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStatus, String> {
+    read_active_clients_status(true)
+}
+
+/// A standalone server only knows the bindings in its account index.
+pub(crate) fn read_active_clients_status(
+    probe_local: bool,
+) -> Result<crate::models::ActiveClientsStatus, String> {
     let index = load_account_index()?;
     let mut status = crate::models::ActiveClientsStatus {
         classic_account_id: index.current_classic_account_id.clone(),
@@ -4567,6 +4581,32 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
         acp_email: None,
     };
 
+    if probe_local {
+        probe_active_clients(&index, &mut status);
+    }
+
+    // Fallback if index has current_account_id and current_target_ide
+    if status.classic_account_id.is_none()
+        && status.ide_account_id.is_none()
+        && status.agy_account_id.is_none()
+        && status.acp_account_id.is_none()
+    {
+        if let Some(ref curr_id) = index.current_account_id {
+            match index.current_target_ide.as_deref() {
+                Some("ide") => status.ide_account_id = Some(curr_id.clone()),
+                Some("agy") => status.agy_account_id = Some(curr_id.clone()),
+                Some("acp" | "plugin" | "ide-plugin") => {
+                    status.acp_account_id = Some(curr_id.clone())
+                }
+                _ => status.classic_account_id = Some(curr_id.clone()),
+            }
+        }
+    }
+
+    Ok(status)
+}
+
+fn probe_active_clients(index: &AccountIndex, status: &mut crate::models::ActiveClientsStatus) {
     // [FIX #3726] 针对探测出的外部 refresh_token 进行快速按需匹配（彻底杜绝全量加载数百个小文件与 SQLite 密集查询）
     let find_email_by_id = |id: &str| -> Option<String> {
         index
@@ -4640,21 +4680,18 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
         .first()
         .and_then(|st| find_by_rt(&st.refresh_token));
 
-    // 经典款旧版 SQLite 数据库 (Antigravity < 2.0.0)
-    let classic_db_acc = crate::modules::db::get_db_path(Some("classic"))
+    // Match apply_account_credentials: if the version is unknown, an existing
+    // classic database selects SQLite. IDE writes the shared keyring separately.
+    let classic_db = crate::modules::db::get_db_path(Some("classic"))
         .ok()
-        .filter(|p| p.exists())
-        .and_then(|p| crate::modules::migration::extract_oauth_state_from_file(&p).ok())
-        .and_then(|st| find_by_rt(&st.refresh_token));
-
-    // 判断经典款是否为 2.0+ 原生版本（>= 2.0.0 使用 Keyring，< 2.0.0 使用 SQLite）
+        .filter(|path| path.exists());
     let is_classic_v2 =
         crate::modules::version::get_antigravity_version_with_path(Some("classic"), None)
             .map(|v| {
                 crate::modules::version::compare_version(&v.short_version, "2.0.0")
                     != std::cmp::Ordering::Less
             })
-            .unwrap_or(true);
+            .unwrap_or(classic_db.is_none());
 
     // 系统钥匙串（Keyring / Secret Service）：Antigravity 2.0+ 原生经典款与 CLI 共享的核心凭据
     // 被动状态探测使用单飞 + 短 TTL 缓存 + 拒绝冷却 + 本地文件回退，避免 macOS 并发/循环弹出钥匙串授权框；
@@ -4667,31 +4704,31 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
         None
     };
 
-    // 3. 确定经典款当前账号
-    if is_classic_v2 {
-        if let Some((ref k_id, ref k_email)) = keyring_acc {
-            if index.current_target_ide.as_deref() != Some("agy")
-                || index.current_classic_account_id.as_deref() == Some(k_id)
-            {
-                status.classic_account_id = Some(k_id.clone());
-                status.classic_email = Some(k_email.clone());
-            }
-        }
-    } else if let Some((ref db_id, ref db_email)) = classic_db_acc {
-        status.classic_account_id = Some(db_id.clone());
-        status.classic_email = Some(db_email.clone());
-    }
-    if status.classic_account_id.is_none() {
-        if let Some(ref id) = index.current_classic_account_id {
-            status.classic_account_id = Some(id.clone());
-            status.classic_email = find_email_by_id(id);
-        }
-    } else if status.classic_email.is_none() {
-        if let Some(ref id) = status.classic_account_id {
-            if let Some(email) = find_email_by_id(id) {
-                status.classic_email = Some(email);
-            }
-        }
+    // IDE and CLI also write the shared keyring. A value matching their known
+    // bindings is insufficient to override a different classic binding, even
+    // after a later plugin switch has changed current_target_ide.
+    let classic = if is_classic_v2 {
+        keyring_acc
+            .as_ref()
+            .filter(|(id, _)| {
+                index.current_classic_account_id.as_ref() == Some(id)
+                    || (index.current_ide_account_id.as_ref() != Some(id)
+                        && index.current_agy_account_id.as_ref() != Some(id))
+            })
+            .cloned()
+    } else {
+        classic_db
+            .and_then(|path| crate::modules::migration::extract_oauth_state_from_file(&path).ok())
+            .and_then(|state| find_by_rt(&state.refresh_token))
+    };
+    if let Some((id, email)) = classic {
+        status.classic_account_id = Some(id);
+        status.classic_email = Some(email);
+    } else {
+        status.classic_email = status
+            .classic_account_id
+            .as_deref()
+            .and_then(find_email_by_id);
     }
 
     // 4. 确定 CLI (agy) 当前账号
@@ -4748,26 +4785,6 @@ pub fn detect_active_clients_status() -> Result<crate::models::ActiveClientsStat
             }
         }
     }
-
-    // Fallback if index has current_account_id and current_target_ide
-    if status.classic_account_id.is_none()
-        && status.ide_account_id.is_none()
-        && status.agy_account_id.is_none()
-        && status.acp_account_id.is_none()
-    {
-        if let Some(ref curr_id) = index.current_account_id {
-            match index.current_target_ide.as_deref() {
-                Some("ide") => status.ide_account_id = Some(curr_id.clone()),
-                Some("agy") => status.agy_account_id = Some(curr_id.clone()),
-                Some("acp" | "plugin" | "ide-plugin") => {
-                    status.acp_account_id = Some(curr_id.clone())
-                }
-                _ => status.classic_account_id = Some(curr_id.clone()),
-            }
-        }
-    }
-
-    Ok(status)
 }
 
 /// Resolve the active email for a target IDE from live client state.

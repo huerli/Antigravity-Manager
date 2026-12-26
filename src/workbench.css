@@ -133,8 +133,7 @@
 }
 .ag-ui button.ag-flat,
 .ag-ui button.ag-ico,
-.ag-ui button.ag-link,
-.ag-ui button.ag-identity {
+.ag-ui button.ag-link {
     background: transparent;
     border: 0;
     box-shadow: none;
@@ -410,9 +409,6 @@
     background: var(--sel);
     font-weight: 600;
 }
-.ag-shell .ag-navitem .ag-dot {
-    margin-inline-start: auto;
-}
 .ag-shell .ag-foot {
     margin-top: auto;
 }
@@ -586,32 +582,6 @@
 .ag-shell .ag-pair b {
     font-weight: 550;
 }
-.ag-shell .ag-clienthead {
-    padding-bottom: 11px;
-}
-.ag-shell .ag-acctrow {
-    display: grid;
-    grid-template-columns: minmax(186px, 1.65fr) minmax(90px, 1fr) minmax(90px, 1fr) 83px;
-    align-items: center;
-    gap: clamp(14px, 3.3vw, 42px);
-    padding: 10px 20px;
-    min-height: var(--row);
-    border-top: 1px solid var(--line);
-}
-.ag-shell .ag-acctrow.ag-labels {
-    background: var(--subtle);
-    color: var(--mut);
-    min-height: 35px;
-    padding-block: 7px;
-    font-size: 12px;
-    font-weight: 500;
-}
-.ag-shell .ag-acctrow.ag-labels .ag-bar {
-    gap: 5px;
-}
-.ag-shell .ag-acctrow > :last-child {
-    justify-self: end;
-}
 .ag-shell .ag-identity {
     justify-content: start;
     gap: 10px;
@@ -621,10 +591,6 @@
     white-space: normal;
     text-align: left;
     justify-self: start;
-}
-.ag-shell button.ag-identity:hover:not(:disabled) {
-    background: transparent;
-    color: var(--ag-brand);
 }
 .ag-shell .ag-name {
     display: flex;
@@ -667,15 +633,6 @@
     border-radius: 5px;
     color: var(--mut);
 }
-.ag-shell .ag-quota {
-    display: grid;
-    gap: 6px;
-    min-width: 0;
-}
-.ag-shell .ag-quota b {
-    font-size: 13px;
-    font-weight: 600;
-}
 .ag-shell .ag-meter {
     height: 5px;
     border-radius: 6px;
@@ -689,25 +646,6 @@
     display: block;
     background: var(--fill, var(--ag-brand));
     border-radius: inherit;
-}
-.ag-shell .ag-rec {
-    padding: 2px 5px;
-    font-size: 10.5px;
-    color: var(--ag-brand);
-    background: var(--sel);
-    border-radius: 4px;
-    font-weight: 500;
-}
-.ag-shell .ag-rec.ag-ora {
-    color: var(--coral);
-    background: color-mix(in srgb, var(--coral) 10%, var(--paper));
-}
-.ag-shell .ag-acctrow .ag-switch {
-    width: 81px;
-    max-width: 100%;
-    white-space: normal;
-    min-height: 30px;
-    font-size: 12px;
 }
 .ag-shell .ag-service {
     min-height: 62px;
@@ -787,26 +725,6 @@
 .ag-shell .ag-panel > .ag-entry {
     padding-inline: 18px;
 }
-.ag-shell .ag-accountline {
-    display: grid;
-    grid-template-columns: 1.85fr 1fr 0.95fr 0.95fr 56px;
-    align-items: center;
-    gap: 14px;
-    padding: 12px 19px;
-    min-height: 61px;
-    border-top: 1px solid var(--line);
-}
-.ag-shell .ag-accountline.ag-labels {
-    font-size: 12px;
-    color: var(--mut);
-    min-height: 36px;
-    padding-block: 8px;
-    background: var(--subtle);
-    font-weight: 500;
-}
-.ag-shell .ag-accountline > :last-child {
-    justify-self: end;
-}
 .ag-shell .ag-footline {
     padding: 13px 19px;
     border-top: 1px solid var(--line);
@@ -869,7 +787,7 @@
     width: 60px;
     padding-inline: 8px;
 }
-.ag-shell[data-narrow='yes'] .ag-sidebar :is(.ag-navtext, .ag-groupname, .ag-dot) {
+.ag-shell[data-narrow='yes'] .ag-sidebar :is(.ag-navtext, .ag-groupname) {
     display: none;
 }
 .ag-shell[data-narrow='yes'] .ag-sidebar :is(.ag-navitem, .ag-brand) {
@@ -931,11 +849,6 @@
         font-size: 14px;
         gap: 4px;
     }
-    .ag-shell .ag-acctrow,
-    .ag-shell .ag-accountline {
-        padding-inline: 15px;
-        gap: 17px;
-    }
     .ag-shell .ag-ptop {
         padding-inline: 15px;
     }
@@ -989,22 +902,6 @@
     .ag-shell .ag-head h1 {
         font-size: 19px;
     }
-    .ag-shell .ag-acctrow {
-        gap: 14px;
-        grid-template-columns: minmax(165px, 1.7fr) 1fr 1fr 68px;
-    }
-    .ag-shell .ag-acctrow .ag-switch {
-        width: auto;
-        padding: 5px 8px;
-    }
-    .ag-shell .ag-accountline {
-        gap: 10px;
-        grid-template-columns: 1.86fr 1fr 0.78fr 0.78fr 40px;
-        padding-inline: 11px;
-    }
-    .ag-shell .ag-accountline .ag-avatar {
-        display: none;
-    }
     .ag-shell .ag-avatar {
         width: 30px;
         height: 30px;
@@ -1020,9 +917,6 @@
     }
     .ag-shell .ag-email {
         font-size: 11.5px;
-    }
-    .ag-shell .ag-accountline .ag-name {
-        gap: 4px;
     }
 }
 @media (max-width: 691px) {
@@ -1068,9 +962,6 @@
         min-height: 33px;
         padding-block: 6px;
     }
-    .ag-shell .ag-acctrow {
-        padding-inline: 14px;
-    }
     .ag-shell .ag-head .ag-main {
         padding-inline: 10px;
     }
@@ -1105,9 +996,6 @@
     .ag-shell .ag-count strong {
         font-size: 23px;
     }
-    .ag-shell .ag-accountline .ag-quota {
-        grid-column: span 1;
-    }
     .ag-shell .ag-gauge {
         gap: 10px;
     }
@@ -1117,9 +1005,6 @@
     .ag-shell .ag-inset {
         padding: 15px;
     }
-    .ag-shell .ag-ptop .ag-filters {
-        gap: 5px;
-    }
     .ag-shell .ag-service .ag-tileicon {
         display: none;
     }
@@ -1128,69 +1013,6 @@
     }
     .ag-shell .ag-aptitle > svg {
         display: none;
-    }
-    .ag-shell .ag-acctrow {
-        grid-template-columns: 1fr 1fr auto;
-        gap: 8px 16px;
-        padding-block: 12px;
-    }
-    .ag-shell .ag-acctrow.ag-labels,
-    .ag-shell .ag-accountline.ag-labels {
-        display: none;
-    }
-    .ag-shell .ag-acctrow .ag-identity {
-        grid-column: 1/3;
-    }
-    .ag-shell .ag-acctrow .ag-switch {
-        grid-column: 3;
-        grid-row: 1;
-    }
-    .ag-shell .ag-acctrow .ag-quota {
-        grid-row: 2;
-    }
-    .ag-shell .ag-quota .ag-mobilelabel {
-        display: inline;
-        color: var(--mut);
-        font-size: 11px;
-    }
-    .ag-shell .ag-acctrow:has(.ag-quota) {
-        grid-template-columns: 1fr 1fr;
-    }
-    .ag-shell .ag-acctrow:has(.ag-quota) .ag-identity {
-        grid-column: 1/-1;
-        grid-row: 1;
-        min-width: 0;
-        max-width: calc(100% - 82px);
-    }
-    .ag-shell .ag-acctrow:has(.ag-quota) .ag-switch {
-        grid-column: 2;
-    }
-    .ag-shell .ag-acctrow:has(.ag-quota) .ag-quota:last-of-type {
-        justify-self: stretch;
-    }
-    .ag-shell .ag-acctrow .ag-rec {
-        margin-left: 1px;
-    }
-    .ag-shell .ag-quota .ag-pair {
-        gap: 3px;
-        flex-wrap: wrap;
-    }
-    .ag-shell .ag-accountline {
-        grid-template-columns: 1fr 1fr auto;
-        gap: 8px 14px;
-    }
-    .ag-shell .ag-accountline .ag-identity {
-        grid-column: 1/3;
-    }
-    .ag-shell .ag-accountline .ag-quota {
-        grid-row: 2;
-    }
-    .ag-shell .ag-accountline > :last-child {
-        grid-row: 1;
-        grid-column: 3;
-    }
-    .ag-shell .ag-accountline .ag-avatar {
-        display: grid;
     }
     .ag-shell .ag-head h1 {
         font-size: 17px;
@@ -1217,15 +1039,7 @@
         margin-left: auto;
     }
 }
-@media (min-width: 591px) {
-    .ag-shell .ag-mobilelabel {
-        display: none;
-    }
-}
 @media (max-width: 440px) {
-    .ag-shell .ag-ptop .ag-filters {
-        flex-wrap: wrap;
-    }
     .ag-shell .ag-gauge {
         flex-direction: column;
         gap: 3px;
@@ -1243,9 +1057,6 @@
     .ag-shell .ag-ptop .ag-seg button svg {
         display: none;
     }
-    .ag-shell .ag-acctrow {
-        padding-inline: 9px;
-    }
     .ag-shell .ag-health {
         gap: 6px;
     }
@@ -1255,9 +1066,6 @@
     }
     .ag-shell .ag-avatar {
         display: none;
-    }
-    .ag-shell .ag-acctrow .ag-name {
-        font-size: 12px;
     }
     .ag-shell .ag-tier {
         font-size: 9px;
@@ -1288,8 +1096,7 @@
     .ag-ui .ag-ico,
     .ag-ui button.ag-smallbtn,
     .ag-ui .ag-navitem,
-    .ag-ui .ag-health button,
-    .ag-ui .ag-acctrow .ag-switch {
+    .ag-ui .ag-health button {
         min-height: 44px;
     }
     .ag-ui :is(input, select, textarea):not(.ag-switchbox) {
@@ -1365,30 +1172,6 @@
 .ag-shell .ag-block {
     min-width: 0;
 }
-.ag-shell .ag-accountline .ag-identity {
-    width: 100%;
-}
-.ag-shell .ag-accountline .ag-accountcell {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-}
-.ag-shell .ag-accountcell input[type='checkbox'] {
-    flex: none;
-    width: 15px;
-    min-height: 15px;
-    accent-color: var(--action);
-}
-@media (max-width: 590px) {
-    .ag-shell .ag-accountcell {
-        grid-column: 1/3;
-    }
-    .ag-shell .ag-accountline .ag-status {
-        grid-column: 1/-1;
-        grid-row: 3;
-    }
-}
 
 .ag-ui input.ag-check {
     min-height: 16px;
@@ -1431,7 +1214,6 @@
 .ag-shell .ag-huge {
     font-size: clamp(18px, 3vw, 28px);
 }
-.ag-shell[data-compact='yes'] .ag-accountline:not(.ag-labels),
 .ag-shell[data-compact='yes'] .ag-entry {
     padding-block: 7px;
     min-height: 48px;
@@ -1444,9 +1226,6 @@
 }
 .ag-shell .ag-ui [hidden] {
     display: none !important;
-}
-.ag-shell .ag-accountline .ag-status {
-    overflow-wrap: anywhere;
 }
 .ag-shell .ag-modalcontent form button[type='submit'],
 .ag-shell .ag-modalcontent form button:not([type]) {

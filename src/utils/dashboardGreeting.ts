@@ -2,7 +2,7 @@ import type { Account, ActiveClientsStatus } from '../types/account';
 
 export type ClientTarget = 'classic' | 'ide' | 'agy' | 'acp';
 
-const CLIENT_ORDER: ClientTarget[] = ['classic', 'ide', 'agy', 'acp'];
+export const CLIENT_ORDER: ClientTarget[] = ['classic', 'ide', 'agy', 'acp'];
 
 export function getClientAccountId(
     target: ClientTarget,
@@ -43,7 +43,9 @@ export function resolveActiveClientAccount(
         const found = accounts.find((acc) => acc.id === boundId);
         if (found) return found;
     }
-    if (target === 'classic' && fallbackAccount) {
+    // Only legacy snapshots lack the four explicit bindings. A null classic id is meaningful.
+    const legacy = !CLIENT_ORDER.some(client => getClientAccountId(client, activeClients) !== undefined);
+    if (target === 'classic' && legacy && fallbackAccount) {
         return fallbackAccount;
     }
     return null;

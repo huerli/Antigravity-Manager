@@ -95,7 +95,6 @@ pub struct AppState {
     pub monitor: Arc<crate::proxy::monitor::ProxyMonitor>,
     pub experimental: Arc<RwLock<crate::proxy::config::ExperimentalConfig>>,
     pub debug_logging: Arc<RwLock<crate::proxy::config::DebugLoggingConfig>>,
-    pub switching: Arc<RwLock<bool>>, // [NEW] 账号切换状态，用于防止并发切换
     pub integration: crate::modules::integration::SystemManager, // [NEW] 系统集成层实现
     pub account_service: Arc<crate::modules::account_service::AccountService>, // [NEW] 账号管理服务层
     pub security: Arc<RwLock<crate::proxy::ProxySecurityConfig>>,              // [NEW] 安全配置状态
@@ -632,7 +631,6 @@ impl AxumServer {
             monitor: monitor.clone(),
             experimental: experimental_state.clone(),
             debug_logging: debug_logging_state.clone(),
-            switching: Arc::new(RwLock::new(false)),
             integration: integration.clone(),
             account_service: Arc::new(crate::modules::account_service::AccountService::new(
                 integration.clone(),
@@ -796,6 +794,7 @@ impl AxumServer {
                 get(admin_list_accounts).post(admin_add_account),
             )
             .route("/accounts/current", get(admin_get_current_account))
+            .route("/accounts/active-clients", get(admin_active_clients))
             .route("/accounts/switch", post(admin_switch_account))
             .route("/accounts/refresh", post(admin_refresh_all_quotas))
             .route("/accounts/:accountId", delete(admin_delete_account))
@@ -1841,6 +1840,26 @@ async fn admin_export_accounts(
     Ok(Json(response))
 }
 
+async fn admin_active_clients(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    let desktop = matches!(
+        state.integration,
+        crate::modules::integration::SystemManager::Desktop(_)
+    );
+    tokio::task::spawn_blocking(move || account::read_active_clients_status(desktop))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|status| status)
+        .map(Json)
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error }),
+            )
+        })
+}
+
 async fn admin_get_current_account(
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
@@ -2025,23 +2044,6 @@ async fn admin_switch_account(
     State(state): State<AppState>,
     Json(payload): Json<SwitchRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
-    {
-        let switching = state.switching.read().await;
-        if *switching {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    error: "Another switch operation is already in progress".to_string(),
-                }),
-            ));
-        }
-    }
-
-    {
-        let mut switching = state.switching.write().await;
-        *switching = true;
-    }
-
     let resolved_account_id = match account::resolve_account_summary(
         Some(&payload.account_id),
         payload.target_ide.as_deref(),
@@ -2059,11 +2061,6 @@ async fn admin_switch_account(
         .account_service
         .switch_account(&resolved_account_id, payload.target_ide.as_deref())
         .await;
-
-    {
-        let mut switching = state.switching.write().await;
-        *switching = false;
-    }
 
     match result {
         Ok(()) => {
@@ -2085,10 +2082,12 @@ async fn admin_switch_account(
         }
         Err(e) => {
             logger::log_error(&format!("[API] Account switch failed: {}", e));
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { error: e }),
-            ))
+            let status = if e == account::SWITCH_BUSY {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err((status, Json(ErrorResponse { error: e })))
         }
     }
 }
@@ -6757,7 +6756,6 @@ pub(crate) mod admin_parity_tests {
             debug_logging: std::sync::Arc::new(tokio::sync::RwLock::new(
                 proxy_cfg.debug_logging.clone(),
             )),
-            switching: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
             account_service: std::sync::Arc::new(
                 crate::modules::account_service::AccountService::new(integration.clone()),
             ),
@@ -6809,7 +6807,6 @@ pub(crate) mod admin_parity_tests {
             debug_logging: std::sync::Arc::new(tokio::sync::RwLock::new(
                 proxy_cfg.debug_logging.clone(),
             )),
-            switching: std::sync::Arc::new(tokio::sync::RwLock::new(false)),
             account_service: std::sync::Arc::new(
                 crate::modules::account_service::AccountService::new(integration.clone()),
             ),

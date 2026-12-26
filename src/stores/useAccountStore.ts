@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { ClientTarget } from '../utils/dashboardGreeting';
 import { Account, ActiveClientsStatus, ModelPriorities } from '../types/account';
 import * as accountService from '../services/accountService';
 import {
@@ -10,6 +11,7 @@ interface AccountState {
     accounts: Account[];
     currentAccount: Account | null;
     activeClients: ActiveClientsStatus;
+    switching?: { id: string; client: ClientTarget };
     loading: boolean;
     error: string | null;
 
@@ -22,7 +24,7 @@ interface AccountState {
     fetchCurrentAccount: () => Promise<void>;
     fetchActiveClients: () => Promise<void>;
     deleteAccounts: (accountIds: string[]) => Promise<void>;
-    switchAccount: (accountId: string, targetIde?: string) => Promise<void>;
+    switchAccount: (accountId: string, targetIde: ClientTarget) => Promise<void>;
     refreshQuota: (accountId: string) => Promise<void>;
     refreshAllQuotas: () => Promise<accountService.RefreshStats>;
     batchImportAccounts: (entries: accountService.ImportAccountEntry[]) => Promise<accountService.BatchImportResult>;
@@ -74,19 +76,15 @@ const getInitialActiveClients = (): ActiveClientsStatus => {
     return {};
 };
 
-// Coalesce concurrent getActiveClientsStatus IPC calls (e.g. parallel fetchAccounts +
-// fetchCurrentAccount + focus refresh) so macOS Keychain probes are never fanned out concurrently.
-let activeClientsInFlight: Promise<ActiveClientsStatus> | null = null;
+// Share one probe across list, current-account and focus refreshes. A successful
+// switch invalidates reads started before the client wrote its new binding.
+let activeClientsInFlight: Promise<void> | undefined;
+let bindingRevision = 0;
 
-function getActiveClientsStatusDeduped(): Promise<ActiveClientsStatus> {
-    if (!activeClientsInFlight) {
-        activeClientsInFlight = accountService
-            .getActiveClientsStatus()
-            .finally(() => {
-                activeClientsInFlight = null;
-            });
-    }
-    return activeClientsInFlight;
+function cacheClients(status: ActiveClientsStatus) {
+    try {
+        localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(status));
+    } catch (_) {}
 }
 
 export const useAccountStore = create<AccountState>((set, get) => ({
@@ -104,13 +102,12 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }
         try {
             console.log('[Store] Fetching accounts...');
-            const [accounts, activeClients] = await Promise.all([
+            const [accounts] = await Promise.all([
                 accountService.listAccounts(),
-                getActiveClientsStatusDeduped().catch(() => ({} as ActiveClientsStatus))
+                get().fetchActiveClients(),
             ]);
             try {
                 localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(sanitizeAccountsForCache(accounts)));
-                localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(activeClients));
             } catch (_) {}
             const quotaRequests: AccountState['quotaRequests'] = {};
             const previous = get().quotaRequests;
@@ -120,7 +117,7 @@ export const useAccountStore = create<AccountState>((set, get) => ({
                     quotaRequests[id] = request;
                 }
             }
-            set({ accounts, activeClients, quotaRequests, accountListFailed: false, ...(silent ? {} : { loading: false }) });
+            set({ accounts, quotaRequests, accountListFailed: false, ...(silent ? {} : { loading: false }) });
         } catch (error) {
             set({ accountListFailed: true });
             if (!silent) {
@@ -130,33 +127,45 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     },
 
     fetchCurrentAccount: async () => {
+        const revision = bindingRevision;
         set({ loading: true, error: null });
         try {
-            const [account, activeClients] = await Promise.all([
+            const [account] = await Promise.all([
                 accountService.getCurrentAccount(),
-                getActiveClientsStatusDeduped().catch(() => ({} as ActiveClientsStatus))
+                get().fetchActiveClients(),
             ]);
+            if (revision !== bindingRevision) return;
             try {
                 if (account) {
                     localStorage.setItem(CURRENT_ACCOUNT_CACHE_KEY, JSON.stringify(sanitizeAccountForCache(account)));
                 } else {
                     localStorage.removeItem(CURRENT_ACCOUNT_CACHE_KEY);
                 }
-                localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(activeClients));
             } catch (_) {}
-            set({ currentAccount: account, activeClients, loading: false });
+            set({ currentAccount: account, loading: false });
         } catch (error) {
-            set({ error: String(error), loading: false });
+            if (revision === bindingRevision) set({ error: String(error), loading: false });
         }
     },
 
-    fetchActiveClients: async () => {
-        try {
-            const activeClients = await getActiveClientsStatusDeduped();
-            set({ activeClients });
-        } catch (error) {
-            console.error('[Store] Fetch active clients failed:', error);
-        }
+    fetchActiveClients: () => {
+        if (activeClientsInFlight) return activeClientsInFlight;
+        const revision = bindingRevision;
+        const pending = accountService.getActiveClientsStatus()
+            .then(activeClients => {
+                if (revision !== bindingRevision) return;
+                cacheClients(activeClients);
+                set({ activeClients });
+            })
+            .catch(error => {
+                // A transient probe failure must not erase the last confirmed bindings.
+                console.error('[Store] Fetch active clients failed:', error);
+            })
+            .finally(() => {
+                if (activeClientsInFlight === pending) activeClientsInFlight = undefined;
+            });
+        activeClientsInFlight = pending;
+        return pending;
     },
 
     deleteAccounts: async (accountIds: string[]) => {
@@ -174,18 +183,24 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }
     },
 
-    switchAccount: async (accountId: string, targetIde?: string) => {
-        set({ loading: true, error: null });
+    switchAccount: async (id, client) => {
+        if (get().switching) return;
+        set({ switching: { id, client } });
         try {
-            await accountService.switchAccount(accountId, targetIde);
-            await Promise.all([
-                get().fetchCurrentAccount(),
-                get().fetchActiveClients(),
-            ]);
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
+            await accountService.switchAccount(id, client);
+            bindingRevision++;
+            activeClientsInFlight = undefined;
+            const { accounts, activeClients } = get();
+            const confirmed = {
+                ...activeClients,
+                [client + '_account_id']: id,
+                [client + '_email']: accounts.find(a => a.id === id)?.email,
+            };
+            cacheClients(confirmed);
+            set({ activeClients: confirmed });
+            await get().fetchCurrentAccount();
+        } finally {
+            set({ switching: undefined });
         }
     },
 

@@ -1,326 +1,288 @@
-import { useEffect, useState, useMemo, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
-import { RefreshCw, CodeXml, Blocks, Laptop, Terminal, ChevronRight, Plus } from 'lucide-react';
+import { Blocks, CodeXml, Fingerprint, Laptop, Plus, RefreshCw, Tag, Terminal } from 'lucide-react';
 import { useAccountStore } from '../../stores/useAccountStore';
-import { describeAccount, pct, type Row, type Model } from '../../utils/accountOverview';
+import { describeAccount, type Row } from '../../utils/accountOverview';
 import {
-    extractAccountDisplayName,
+    CLIENT_ORDER,
     resolveActiveClientAccount,
     resolveInitialClientTarget,
     type ClientTarget,
 } from '../../utils/dashboardGreeting';
 import { isTauri } from '../../utils/env';
-import { Dialog, Segments } from '../layout/Workbench';
+import { Dialog } from '../layout/Workbench';
 import { showToast } from '../common/ToastContainer';
 import AddAccountDialog from './AddAccountDialog';
+import AccountTransfer from './AccountTransfer';
 import AccountDetailsDialog from './AccountDetailsDialog';
 import DeviceFingerprintDialog from './DeviceFingerprintDialog';
 
-export function Identity({ row, current, onClick }: { row: Row; current?: boolean; onClick?: () => void }) {
-    const { t } = useTranslation();
-    const { account, tier } = row;
-    const name = extractAccountDisplayName(account) || account.email;
-    const colors = ['#6370ec', '#db8b47', '#2ca791', '#995cd2', '#4180cd'];
-    const content = (
-        <>
-            <span
-                className="ag-avatar"
-                style={{ '--av': colors[(name.charCodeAt(0) || 0) % colors.length] } as CSSProperties}
-            >
-                {name.slice(0, 1).toUpperCase()}
-            </span>
-            <span className="ag-usertext">
-                <span className="ag-name">
-                    {name}
-                    <span className="ag-tier">{tier.toUpperCase()}</span>
-                    {current && <span className="ag-pill ag-blue">{t('wb.current')}</span>}
-                </span>
-                <span className="ag-email">{account.email}</span>
-                {account.custom_label && <span className="ag-dim break-all">{account.custom_label}</span>}
-            </span>
-        </>
-    );
-    return onClick ? (
-        <button className="ag-identity" onClick={onClick}>
-            {content}
-        </button>
-    ) : (
-        <div className="ag-identity ag-bar">{content}</div>
-    );
-}
+type Selection = { action: 'add' } | { action: 'quota' | 'device' | 'label'; id: string };
+type Filter = 'all' | 'ok' | 'abnormal';
+type Failure = { id: string; message: string };
 
-export function Quota({
-    row,
-    model,
-    recommended,
-}: {
-    row: Row;
-    model: Model;
-    recommended?: boolean;
-}) {
-    const { t } = useTranslation();
-    const value = row[model]['5h']?.percentage ?? null;
-    return (
-        <div className="ag-quota">
-            <div className="ag-pair">
-                <b>{pct(value)}</b>
-                <span className="ag-mobilelabel">{model} 5H</span>
-                {recommended && (
-                    <span className={model === 'Gemini' ? 'ag-rec' : 'ag-rec ag-ora'}>{t('wb.suggest')}</span>
-                )}
-            </div>
-            <span className="ag-meter">
-                <i
-                    style={{
-                        background: model === 'Gemini' ? 'var(--blue)' : 'var(--coral)',
-                        width: (value ?? 0) + '%',
-                    }}
-                />
-            </span>
-        </div>
-    );
-}
+const icons = { classic: Laptop, ide: CodeXml, agy: Terminal, acp: Blocks };
+let lastClient: ClientTarget | undefined;
 
-type Action = 'detail' | 'switch' | 'pick' | 'quota' | 'device' | 'add' | 'label';
-type Selection = { action: Action; id?: string };
-const clients = ['classic', 'ide', 'agy', 'acp'] as const;
 export function useWorkspace() {
-    const { t } = useTranslation();
-    const navigate = useNavigate();
+    const { t, i18n } = useTranslation();
     const store = useAccountStore();
     const {
         accounts,
         activeClients,
         currentAccount,
+        switching,
         fetchAccounts,
         fetchActiveClients,
         fetchCurrentAccount,
     } = store;
-    const [choice, setChoice] = useState<ClientTarget>();
-    const target = choice ?? resolveInitialClientTarget(activeClients);
+    const panel = useRef<HTMLElement>(null);
+    const [choice, setChoice] = useState<ClientTarget | undefined>(lastClient);
     const [selection, setSelection] = useState<Selection>();
-    const [busy, setBusy] = useState(false);
-    const [error, setError] = useState('');
-    const [label, setLabel] = useState('');
+    const [failures, setFailures] = useState<Partial<Record<ClientTarget, Failure>>>({});
+    const [refreshing, setRefreshing] = useState(false);
+    const [filter, setFilter] = useState<Filter>('all');
+    const [query, setQuery] = useState('');
+    const [plan, setPlan] = useState('');
+    // Null means a card switches clients. An empty set means batch mode with no selection.
+    const [marked, setMarked] = useState<Set<string> | null>(null);
     const rows = useMemo(() => accounts.map(describeAccount), [accounts]);
-    const pool = useMemo(() => rows.filter((row) => !row.abnormal), [rows]);
-    const active = (client: ClientTarget) =>
-        resolveActiveClientAccount(client, accounts, activeClients, currentAccount)?.id;
-    const current = rows.find((r) => r.account.id === active(target));
-    const choices = pool.filter((r) => r !== current);
-    const row = rows.find((r) => r.account.id === selection?.id);
+    const pool = useMemo(() => rows.filter((r) => !r.abnormal), [rows]);
     const names = { classic: t('wb.classic'), ide: 'IDE', agy: 'CLI', acp: t('wb.plugin') };
-    const icons = { classic: Laptop, ide: CodeXml, agy: Terminal, acp: Blocks };
-    const selector = (
-        <Segments
-            label={t('wb.client')}
-            value={target}
-            options={clients.map((c) => {
-                const Icon = icons[c];
-                return [
-                    c,
-                    <>
-                        <Icon size={14} />
-                        {names[c]}
-                    </>,
-                ] as const;
-            })}
-            onChange={setChoice}
-        />
-    );
+    const target = switching?.client ?? choice ?? resolveInitialClientTarget(activeClients);
+    const active = (client: ClientTarget) =>
+        resolveActiveClientAccount(client, accounts, activeClients, currentAccount);
+    const currentId = active(target)?.id;
+    const row =
+        selection && selection.action !== 'add' ? rows.find((r) => r.account.id === selection.id) : undefined;
+
     useEffect(() => {
         void fetchAccounts();
         void fetchCurrentAccount();
         const refresh = () => {
             if (!document.hidden) void fetchActiveClients();
         };
-        if (!isTauri()) return;
-        const id = setInterval(refresh, 60000);
+        const timer = window.setInterval(refresh, 60000);
         window.addEventListener('focus', refresh);
         return () => {
-            clearInterval(id);
+            window.clearInterval(timer);
             window.removeEventListener('focus', refresh);
         };
     }, [fetchAccounts, fetchCurrentAccount, fetchActiveClients]);
-    function open(action: Action, selected?: Row) {
-        setError('');
-        setLabel(selected?.account.custom_label ?? '');
-        setSelection({ action, id: selected?.account.id });
+
+    function showFirst() {
+        const element = panel.current;
+        if (element && element.getBoundingClientRect().top < 0) element.scrollIntoView({ block: 'start' });
     }
-    function close() {
-        setSelection(undefined);
-        setError('');
+    function changeFilters(status: Filter, tier: string, search: string) {
+        if (switching) return;
+        setFilter(status);
+        setPlan(tier);
+        setQuery(search);
+        if (marked) setMarked(new Set());
+        showFirst();
     }
-    async function run(fn: () => Promise<unknown>) {
-        if (busy) return;
-        setBusy(true);
-        setError('');
+    function filterTo(status: Filter) {
+        changeFilters(status, '', '');
+        panel.current?.scrollIntoView({ block: 'start' });
+    }
+    function selectClient(client: ClientTarget) {
+        if (marked || switching) return;
+        lastClient = client;
+        setChoice(client);
+        changeFilters('all', '', '');
+    }
+    async function selectCard(r: Row) {
+        const id = r.account.id;
+        if (marked) {
+            setMarked((previous) => {
+                const next = new Set(previous);
+                if (next.has(id)) next.delete(id);
+                else next.add(id);
+                return next;
+            });
+            return;
+        }
+        if (r.abnormal || id === currentId || useAccountStore.getState().switching) return;
+        lastClient = target;
+        setChoice(target);
+        setFailures((prev) => ({ ...prev, [target]: undefined }));
         try {
-            await fn();
-            close();
-            showToast(t('common.success'), 'success');
-        } catch (e) {
-            if (selection) setError(String(e));
-            else showToast(String(e), 'error');
-        } finally {
-            setBusy(false);
+            await store.switchAccount(id, target);
+        } catch (error) {
+            setFailures((prev) => ({ ...prev, [target]: { id, message: String(error) } }));
         }
     }
     async function refresh() {
-        setBusy(true);
+        setRefreshing(true);
         try {
             const stats = await store.refreshAllQuotas();
             showToast(
                 t('wb.refreshResult', { ok: stats.success, failed: stats.failed }),
                 stats.failed ? 'warning' : 'success',
             );
-        } catch (e) {
-            showToast(String(e), 'error');
+        } catch (error) {
+            showToast(String(error), 'error');
         } finally {
-            setBusy(false);
+            setRefreshing(false);
         }
     }
-    function header(title: string, subtitle: string, extra?: ReactNode) {
-        return (
-            <div className="ag-head">
-                <div className="ag-bar">
-                    <h1>{title}</h1>
-                    <span className="ag-dim">{subtitle}</span>
-                </div>
-                <div className="ag-bar ag-actions ag-wrap">
-                    {extra}
-                    <button
-                        disabled={busy || store.loading || !rows.length}
-                        title={t('wb.refresh')}
-                        onClick={refresh}
-                    >
-                        <RefreshCw size={15} className={busy ? 'ag-spin' : ''} />
-                        <span className="ag-compactlabel">{t('wb.refresh')}</span>
-                    </button>
-                    <button className="ag-main" onClick={() => open('add')}>
-                        <Plus size={15} />
-                        {t('accounts.add_account')}
-                    </button>
-                </div>
-            </div>
-        );
+    function close() {
+        setSelection(undefined);
     }
-    const all = (
-        <button
-            className="ag-link"
-            onClick={() => {
-                close();
-                navigate('/accounts');
-            }}
-        >
-            {t('wb.seeAll')}
-            <ChevronRight size={14} />
-        </button>
-    );
-    const action = selection?.action;
-    const failure = error && (
-        <p role="alert" className="ag-red break-all">
-            {error}
-        </p>
-    );
-    const dialog =
-        action === 'add' ? (
-            <AddAccountDialog onClose={close} onViewQuota={(id) => setSelection({ action: 'quota', id })} />
-        ) : action === 'pick' ? (
-            <Dialog title={names[target] + ' · ' + t('wb.pick')} close={close}>
-                <div className="ag-line ag-dim">
-                    {t('wb.available')}
-                    <span>Gemini / Claude · 5H</span>
-                </div>
-                <div>
-                    {choices.map((r) => (
-                        <div className="ag-entry" key={r.account.id}>
-                            <Identity row={r} onClick={() => open('quota', r)} />
-                            <button onClick={() => open('switch', r)}>
-                                {pct(r.Gemini['5h']?.percentage ?? null)} / {pct(r.Claude['5h']?.percentage ?? null)}
-                                <ChevronRight size={14} />
-                            </button>
-                        </div>
-                    ))}
-                </div>
-                {all}
-            </Dialog>
-        ) : !row ? null : action === 'quota' ? (
-            <AccountDetailsDialog key={row.account.id} row={row} onClose={close} />
-        ) : action === 'device' ? (
-            <DeviceFingerprintDialog account={row.account} onClose={close} />
-        ) : action === 'label' ? (
-            <Dialog title={t('wb.tag')} close={close} busy={busy}>
-                <input aria-label={t('wb.tag')} value={label} onChange={(e) => setLabel(e.target.value)} />
-                {failure}
+    function showDetails(id: string) {
+        setSelection({ action: 'quota', id });
+    }
+    const stamp = rows.reduce((time, r) => Math.max(time, r.account.quota?.last_updated ?? 0), 0);
+    const header = (
+        <div className="ag-head">
+            <div className="ag-bar">
+                <h1>{t('nav.dashboard')}</h1>
+                {stamp > 0 && (
+                    <span className="ag-dim">
+                        {t('wb.updated', {
+                            time: new Date(stamp * 1000).toLocaleTimeString(i18n.language, {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                            }),
+                        })}
+                    </span>
+                )}
+            </div>
+            <div className="ag-bar ag-actions ag-wrap">
+                {!marked && <AccountTransfer disabled={!!switching} />}
+                <button
+                    disabled={refreshing || !!switching || store.loading || !rows.length}
+                    title={t('wb.refresh')}
+                    aria-label={t('wb.refresh')}
+                    onClick={refresh}
+                >
+                    <RefreshCw size={15} className={refreshing ? 'ag-spin' : ''} />
+                    <span className="ag-compactlabel">{t('wb.refresh')}</span>
+                </button>
                 <button
                     className="ag-main"
-                    disabled={busy}
-                    onClick={() => run(() => store.updateAccountLabel(row.account.id, label.trim()))}
+                    disabled={!!switching}
+                    onClick={() => setSelection({ action: 'add' })}
                 >
-                    {t('common.save')}
+                    <Plus size={15} />
+                    {t('accounts.add_account')}
                 </button>
-            </Dialog>
-        ) : action === 'switch' ? (
-            <Dialog title={t('wb.change')} close={close} busy={busy}>
-                <fieldset disabled={busy}>{selector}</fieldset>
-                <p>{t('wb.switchHint', { client: names[target] })}</p>
-                <div className="ag-block">
-                    <Identity row={row} current={row === current} />
-                </div>
-                {failure}
-                <div className="ag-modalactions">
-                    <button disabled={busy} onClick={close}>
-                        {t('common.cancel')}
-                    </button>
+            </div>
+        </div>
+    );
+    const selector = (
+        <div className="ag-seg ag-opener" role="group" aria-label={t('wb.client')}>
+            {CLIENT_ORDER.map((client) => {
+                const Icon = icons[client];
+                return (
                     <button
-                        className="ag-main"
-                        disabled={busy || row.abnormal || row === current}
-                        onClick={() => run(() => store.switchAccount(row.account.id, target))}
+                        key={client}
+                        title={names[client] + ' · ' + (active(client)?.email || t('wb.unbound'))}
+                        aria-pressed={target === client}
+                        disabled={!!marked || !!switching}
+                        onClick={() => selectClient(client)}
                     >
-                        {t('wb.confirm')}
+                        <Icon size={14} />
+                        {names[client]}
                     </button>
-                </div>
-            </Dialog>
-        ) : (
-            <Dialog title={t('wb.details')} close={close}>
-                <div className="ag-line">
-                    <Identity row={row} />
-                    <button className={row.abnormal ? 'ag-warn' : 'ag-soft'} onClick={() => open('quota', row)}>
-                        {t(row.abnormal ? 'wb.handle' : 'accounts.details.title')}
+                );
+            })}
+        </div>
+    );
+    const dialog =
+        selection?.action === 'add' ? (
+            <AddAccountDialog onClose={close} onViewQuota={showDetails} />
+        ) : !row ? null : selection?.action === 'quota' ? (
+            <AccountDetailsDialog key={row.account.id} row={row} onClose={close}>
+                <div className="ag-bar ag-wrap ag-detail-actions">
+                    <button
+                        className="ag-smallbtn"
+                        onClick={() => setSelection({ action: 'label', id: row.account.id })}
+                    >
+                        <Tag size={14} />
+                        {t('wb.tag')}
                     </button>
-                </div>
-                <div className="ag-line">
-                    <span className="ag-mut">{t('wb.client')}</span>
-                    {clients
-                        .filter((c) => active(c) === row.account.id)
-                        .map((c) => names[c])
-                        .join(' / ') || t('wb.unbound')}
-                </div>
-                <fieldset className="ag-bar ag-wrap">
-                    {!row.abnormal && (
-                        <button className="ag-main" onClick={() => open('switch', row)}>
-                            {t('wb.change')}
+                    {isTauri() && (
+                        <button
+                            className="ag-smallbtn"
+                            onClick={() => setSelection({ action: 'device', id: row.account.id })}
+                        >
+                            <Fingerprint size={14} />
+                            {t('wb.device')}
                         </button>
                     )}
-                    <button onClick={() => open('label', row)}>{t('wb.tag')}</button>
-                    {isTauri() && <button onClick={() => open('device', row)}>{t('wb.device')}</button>}
-                </fieldset>
-            </Dialog>
+                </div>
+            </AccountDetailsDialog>
+        ) : selection?.action === 'device' ? (
+            <DeviceFingerprintDialog account={row.account} onClose={close} />
+        ) : (
+            <LabelDialog row={row} close={close} />
         );
     return {
+        header,
+        selector,
+        dialog,
+        panel,
         rows,
         pool,
-        current,
-        choices,
-        selector,
-        open,
-        header,
-        dialog,
-        all,
+        target,
         client: names[target],
+        currentId,
+        switching,
+        failure: marked ? undefined : failures[target],
+        query,
+        plan,
+        filter,
+        changeFilters,
+        filterTo,
+        showFirst,
+        marked,
+        setMarked,
+        selectCard,
+        showDetails,
         loading: store.loading,
         error: store.error,
     };
+}
+
+function LabelDialog({ row, close }: { row: Row; close: () => void }) {
+    const { t } = useTranslation();
+    const [label, setLabel] = useState(row.account.custom_label ?? '');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    async function save() {
+        if (busy) return;
+        setBusy(true);
+        setError('');
+        try {
+            await useAccountStore.getState().updateAccountLabel(row.account.id, label.trim());
+            close();
+            showToast(t('common.success'), 'success');
+        } catch (e) {
+            setError(String(e));
+            setBusy(false);
+        }
+    }
+    return (
+        <Dialog title={t('wb.tag')} close={close} busy={busy}>
+            <input
+                aria-label={t('wb.tag')}
+                value={label}
+                disabled={busy}
+                onChange={(e) => setLabel(e.target.value)}
+                onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void save();
+                }}
+            />
+            {error && (
+                <p role="alert" className="ag-red break-all">
+                    {error}
+                </p>
+            )}
+            <button className="ag-main" disabled={busy} onClick={save}>
+                {t('common.save')}
+            </button>
+        </Dialog>
+    );
 }

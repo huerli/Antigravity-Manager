@@ -44,6 +44,14 @@ fn snapshot_processes_basic() -> System {
     system
 }
 
+// A snapshot can catch an exited launcher before its parent has reaped it.
+fn live_processes(system: &System) -> impl Iterator<Item = (&sysinfo::Pid, &sysinfo::Process)> {
+    system
+        .processes()
+        .iter()
+        .filter(|(_, process)| process.status() != sysinfo::ProcessStatus::Zombie)
+}
+
 /// Split `process.cmd()` into lowercase `(argv0, args_joined)` (excluding `argv[0]` from args).
 fn split_process_cmd_lower(process: &sysinfo::Process) -> (String, String) {
     let mut args = process.cmd().iter();
@@ -214,7 +222,7 @@ fn get_ide_exe_paths(system: &System) -> std::collections::HashSet<String> {
 
     // Fallback: reuse unified `classify_process` (exe/name + `--user-data-dir` only)
     // so workspace/folder arguments mentioning "antigravity-ide" never poison classic detection.
-    for (_pid, process) in system.processes() {
+    for (_pid, process) in live_processes(system) {
         let name = process.name().to_string_lossy().to_lowercase();
         let exe_path = process
             .exe()
@@ -237,7 +245,7 @@ fn get_ide_exe_paths(system: &System) -> std::collections::HashSet<String> {
 pub fn is_process_running_by_name(target_name: &str) -> bool {
     let system = snapshot_processes_basic();
     let target_lower = target_name.to_lowercase();
-    for (_pid, process) in system.processes() {
+    for (_pid, process) in live_processes(&system) {
         let mut name = process.name().to_string_lossy().to_lowercase();
         if name.ends_with(".exe") {
             name.truncate(name.len() - 4);
@@ -252,7 +260,7 @@ pub fn is_process_running_by_name(target_name: &str) -> bool {
 /// Check if an Antigravity ACP server (`agy_acp_server`) process is currently running.
 pub fn is_acp_server_running() -> bool {
     let system = snapshot_processes_with_identity();
-    for (_pid, process) in system.processes() {
+    for (_pid, process) in live_processes(&system) {
         let name = process.name().to_string_lossy().to_lowercase();
         if name.contains("agy_acp_server") {
             return true;
@@ -284,7 +292,7 @@ pub fn kill_acp_server_processes() -> usize {
     let current_pid = std::process::id();
     let mut killed = 0;
 
-    for (pid, process) in system.processes() {
+    for (pid, process) in live_processes(&system) {
         let pid_u32 = pid.as_u32();
         if pid_u32 == current_pid {
             continue;
@@ -386,7 +394,7 @@ pub fn is_antigravity_running(target_ide: Option<&str>) -> bool {
         .and_then(|c| c.antigravity_ide_executable.as_ref())
         .and_then(|p| std::path::PathBuf::from(p).canonicalize().ok());
 
-    for (pid, process) in system.processes() {
+    for (pid, process) in live_processes(&system) {
         let pid_u32 = pid.as_u32();
         if pid_u32 == current_pid {
             continue;
@@ -550,7 +558,7 @@ fn get_antigravity_pids_from_system(system: &System, target_ide: Option<&str>) -
         .and_then(|c| c.antigravity_ide_executable.as_ref())
         .and_then(|p| std::path::PathBuf::from(p).canonicalize().ok());
 
-    for (pid, process) in system.processes() {
+    for (pid, process) in live_processes(system) {
         let pid_u32 = pid.as_u32();
 
         // Exclude own PID
@@ -711,7 +719,7 @@ fn get_antigravity_pids(target_ide: Option<&str>) -> Vec<u32> {
 pub fn sweep_orphan_language_servers(target_ide: Option<&str>) {
     let system = snapshot_processes_with_identity();
 
-    for (pid, process) in system.processes() {
+    for (pid, process) in live_processes(&system) {
         let name = process.name().to_string_lossy().to_lowercase();
         let exe_path = process
             .exe()
@@ -821,7 +829,7 @@ pub fn language_server_subprocess_pids_from_roots(system: &System, roots: &[u32]
     let mut visited: std::collections::HashSet<u32> = roots.iter().copied().collect();
 
     while let Some(parent) = frontier.pop() {
-        for (pid, process) in system.processes() {
+        for (pid, process) in live_processes(system) {
             if process.parent().map(|p| p.as_u32()) != Some(parent) {
                 continue;
             }
@@ -1284,6 +1292,27 @@ pub fn clean_appimage_env(cmd: &mut Command) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn spawn_client(mut cmd: Command) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        clean_appimage_env(&mut cmd);
+        // Reap short-lived launchers without blocking a thread for long-lived clients.
+        // This synchronous entry point may run outside the Tauri runtime.
+        let runtime = tauri::async_runtime::handle();
+        let _guard = runtime.inner().enter();
+        let mut child = tokio::process::Command::from(cmd).spawn()?;
+        tokio::spawn(async move {
+            if let Err(err) = child.wait().await {
+                crate::modules::logger::log_warn(&format!("Failed to reap Antigravity: {}", err));
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    cmd.spawn().map(drop)
+}
+
 /// True when startup failed because no Antigravity client binary or app bundle is installed.
 pub fn is_client_executable_missing(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
@@ -1425,10 +1454,7 @@ pub fn start_antigravity_with_fallback_path(
                     }
                 }
 
-                #[cfg(target_os = "linux")]
-                clean_appimage_env(&mut cmd);
-
-                cmd.spawn().map_err(|e| format!("Startup failed: {}", e))?;
+                spawn_client(cmd).map_err(|e| format!("Startup failed: {}", e))?;
             }
 
             crate::modules::logger::log_info(&format!(
@@ -1496,10 +1522,7 @@ pub fn start_antigravity_with_fallback_path(
                         cmd.arg(arg);
                     }
                 }
-                #[cfg(target_os = "linux")]
-                clean_appimage_env(&mut cmd);
-
-                cmd.spawn().map_err(|e| {
+                spawn_client(cmd).map_err(|e| {
                     format!(
                         "Startup failed (preferred snapshot path {:?}): {}",
                         pref_path, e
@@ -1580,10 +1603,7 @@ pub fn start_antigravity_with_fallback_path(
                 }
             }
 
-            #[cfg(target_os = "linux")]
-            clean_appimage_env(&mut cmd);
-
-            cmd.spawn().map_err(|e| {
+            spawn_client(cmd).map_err(|e| {
                 format!("Startup failed (detected path {:?}): {}", detected_path, e)
             })?;
 
@@ -1658,7 +1678,7 @@ fn get_process_info(target_ide: Option<&str>) -> (Option<std::path::PathBuf>, Op
     let current_exe = get_current_exe_path();
     let current_pid = std::process::id();
 
-    for (pid, process) in system.processes() {
+    for (pid, process) in live_processes(&system) {
         let pid_u32 = pid.as_u32();
         if pid_u32 == current_pid {
             continue;
