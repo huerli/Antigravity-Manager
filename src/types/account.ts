@@ -1,22 +1,8 @@
 import { isFlagshipModel } from '../utils/modelCategory';
-import {
-    hasAnyCustomModelPriorities,
-    resolveEffectiveModelPriorityDetail,
-} from '../utils/modelPriority';
-
-export type ModelPriorityGroup = 'gemini' | 'claude';
-
 export interface ModelPriorities {
     gemini?: number;
     claude?: number;
     [modelId: string]: number | undefined;
-}
-
-export type ModelAccessMode = 'all' | 'allow' | 'deny';
-
-export interface ModelAccessRule {
-    mode: ModelAccessMode;
-    patterns?: string[];
 }
 
 export interface Account {
@@ -25,7 +11,6 @@ export interface Account {
     name?: string;
     priority?: number;
     model_priorities?: ModelPriorities;
-    model_access?: ModelAccessRule;
     token: TokenData;
     device_profile?: DeviceProfile;
     device_history?: DeviceProfileVersion[];
@@ -280,20 +265,6 @@ export const checkArgonEligibility = checkFlagshipEligibility;
  */
 export function getTierLabel(tier: AccountTier): string {
     return tier.toUpperCase();
-}
-
-export function getEffectiveModelPriority(
-    account: { priority?: number; model_priorities?: ModelPriorities },
-    groupOrModel: ModelPriorityGroup | string
-): number {
-    return resolveEffectiveModelPriorityDetail(account, groupOrModel).priority;
-}
-
-export function hasCustomModelPriorities(account: {
-    priority?: number;
-    model_priorities?: ModelPriorities;
-}): boolean {
-    return hasAnyCustomModelPriorities(account);
 }
 
 export interface ImportAccountEntry {

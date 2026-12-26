@@ -177,7 +177,7 @@ export default function Dashboard() {
     function line(row: Row) {
         return (
             <div key={row.account.id} className="ag-acctrow">
-                <Identity row={row} current={row === current} onClick={() => open('detail', row)} />
+                <Identity row={row} current={row === current} onClick={() => open('quota', row)} />
                 {models.map((model) => (
                     <Quota key={model} model={model} row={row} recommended={best[model] === row} />
                 ))}

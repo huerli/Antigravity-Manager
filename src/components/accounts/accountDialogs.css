@@ -1,0 +1,445 @@
+.ag-shell dialog.ag-account-dialog {
+    --ring-color: light-dark(#5758cf, #abaaff);
+    --ring-muted: light-dark(#5e6880, #aab2cb);
+    --ring-warn: light-dark(#985900, #f5b942);
+    width: min(536px, 95%);
+    max-height: 92%;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: 0 12px 36px #10152524;
+    container-type: inline-size;
+    overflow-wrap: anywhere;
+    overscroll-behavior: contain;
+}
+.ag-shell .ag-account-dialog .ag-dialoghead {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--paper);
+    border-block-end: 1px solid var(--line);
+    padding: 14px 20px;
+    gap: 3px;
+    flex-wrap: nowrap;
+}
+.ag-account-dialog .ag-dialoghead > :first-child {
+    flex: 1;
+    min-width: 0;
+    margin-inline-end: 6px;
+}
+.ag-account-dialog .ag-dialoghead .ag-ico {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0;
+    color: var(--ring-muted);
+}
+.ag-shell .ag-account-dialog .ag-modalcontent {
+    padding: 16px 20px 20px;
+    gap: 12px;
+    grid-template-columns: minmax(0, 1fr);
+}
+.ag-account-dialog .ag-modalcontent button {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+    min-height: 30px;
+    padding: 5px 10px;
+}
+.ag-account-dialog .ag-modalcontent button.ag-main {
+    min-height: 32px;
+    padding-inline: 13px;
+    background: light-dark(#5856d6, #a9a8ff);
+    color: light-dark(#fff, #16172a);
+    font-weight: 600;
+}
+.ag-account-dialog .ag-modalcontent button.ag-main:hover:not(:disabled) {
+    background: light-dark(#4745c2, #bcbaff);
+}
+.ag-account-dialog .ag-quota-heading,
+.ag-account-dialog .ag-allowance {
+    color: var(--ring-muted);
+    font-size: 12px;
+}
+.ag-shell .ag-account-dialog .ag-quota-heading h2 {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--ink);
+    font-size: 14px;
+    font-weight: 600;
+    margin-block-end: 2px;
+}
+.ag-quota-heading bdi {
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    user-select: text;
+}
+.ag-quota-heading .ag-tier {
+    flex: none;
+    color: var(--seltext);
+    background: var(--sel);
+    border: 1px solid color-mix(in srgb, var(--ring-color) 20%, transparent);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+}
+.ag-quota-group + .ag-quota-group {
+    border-top: 1px solid var(--line);
+    margin-top: 17px;
+    padding-top: 17px;
+}
+.ag-account-dialog .ag-quota-group h3 {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 12px;
+}
+.ag-quota-group h3 span {
+    font: 17px/1 sans-serif;
+    color: var(--ring-color);
+}
+.ag-quota-group + .ag-quota-group h3 span {
+    color: var(--coral);
+}
+.ag-quota-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 18px;
+}
+.ag-allowance {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.ag-allowance svg {
+    flex: none;
+    width: 52px;
+    height: 52px;
+}
+.ag-allowance > div {
+    min-width: 0;
+}
+.ag-balance {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-block: 1px;
+    line-height: 1.25;
+}
+.ag-allowance .ag-balance strong {
+    font-size: 19px;
+    font-weight: 650;
+    color: var(--ink);
+}
+.ag-allowance .ag-exhausted,
+.ag-allowance .ag-exhausted strong {
+    color: var(--ring-warn);
+    font-weight: 600;
+}
+.ag-noquota {
+    font-size: 13px;
+    margin-top: 3px;
+}
+.ag-history {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    font-size: 12px;
+    color: var(--ring-muted);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--ring-warn) 9%, transparent);
+    border: 1px solid color-mix(in srgb, var(--ring-warn) 22%, transparent);
+}
+.ag-history b {
+    color: var(--ring-warn);
+}
+.ag-history button.ag-smallbtn {
+    flex: none;
+    padding: 3px 8px;
+    color: var(--ring-warn);
+    background: color-mix(in srgb, var(--ring-warn) 12%, transparent);
+    border: none;
+}
+.ag-account-notice {
+    border: 1px solid var(--line);
+    border-inline-start: 3px solid var(--bad);
+    border-radius: 10px;
+    background: var(--subtle);
+    padding: 12px 14px;
+    font-size: 12px;
+}
+.ag-account-dialog .ag-account-notice h3 {
+    font-size: 13px;
+}
+.ag-account-dialog .ag-account-notice p {
+    color: var(--ring-muted);
+    margin-top: 3px;
+    white-space: pre-line;
+    user-select: text;
+}
+.ag-account-notice > :nth-child(3) {
+    margin-top: 10px;
+}
+.ag-account-notice input {
+    width: 100%;
+}
+.ag-account-notice .ag-bar button {
+    min-height: 28px;
+    padding: 4px 9px;
+}
+@container (max-width: 475px) {
+    .ag-account-dialog .ag-dialoghead,
+    .ag-shell .ag-account-dialog .ag-modalcontent {
+        padding-inline: 14px;
+    }
+    .ag-quota-pair {
+        column-gap: 10px;
+    }
+    .ag-allowance {
+        gap: 8px;
+    }
+    .ag-allowance svg {
+        width: 48px;
+        height: 48px;
+    }
+}
+@container (max-width: 397px) {
+    .ag-shell .ag-account-dialog .ag-dialoghead {
+        padding: 11px 13px;
+    }
+    .ag-shell .ag-account-dialog .ag-quota-heading h2 {
+        font-size: 13px;
+    }
+    .ag-shell .ag-account-dialog .ag-modalcontent {
+        padding: 12px 13px 14px;
+    }
+    .ag-quota-pair {
+        grid-template-columns: 1fr;
+    }
+    .ag-allowance {
+        gap: 12px;
+    }
+    .ag-history b {
+        display: block;
+    }
+}
+@container (max-width: 304px) {
+    .ag-shell .ag-account-dialog .ag-dialoghead {
+        padding: 10px;
+        gap: 1px;
+    }
+    .ag-shell .ag-account-dialog .ag-quota-heading h2 {
+        font-size: 12px;
+        flex-wrap: wrap;
+        gap: 4px;
+    }
+    .ag-quota-heading .ag-tier {
+        font-size: 10.5px;
+        padding-inline: 4px;
+    }
+    .ag-quota-heading [aria-live] {
+        font-size: 11.5px;
+    }
+}
+@media (pointer: coarse) {
+    .ag-shell .ag-account-dialog :is(button, button.ag-ico, button.ag-main, select) {
+        min-height: 44px;
+        min-width: 44px;
+    }
+}
+
+.ag-shell .ag-add-dialog .ag-dialoghead {
+    padding: 14px 16px;
+}
+.ag-shell .ag-add-dialog .ag-modalcontent {
+    padding: 16px;
+    gap: 10px;
+}
+.ag-login-card,
+.ag-import-options,
+.ag-add-state {
+    padding: 12px;
+    border-radius: 12px;
+    background: var(--subtle);
+    border: 1px solid var(--line);
+    font-size: 12px;
+}
+.ag-login-row,
+.ag-proxy-choice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--ring-muted);
+}
+.ag-login-row + .ag-login-row {
+    padding-top: 10px;
+    margin-top: 10px;
+    border-top: 1px solid var(--line);
+}
+.ag-login-row .ag-bar {
+    gap: 10px;
+}
+.ag-login-row .ag-bar > div {
+    min-width: 0;
+}
+.ag-add-dialog .ag-login-row h3 {
+    color: var(--ink);
+    font-size: 13.5px;
+}
+.ag-add-dialog .ag-login-row p {
+    font-size: 11.5px;
+}
+.ag-google-mark {
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
+    flex: none;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--paper);
+}
+.ag-account-dialog .ag-seg {
+    background: var(--quiet);
+    padding: 3px;
+}
+.ag-account-dialog .ag-seg button {
+    padding: 4px 10px;
+    min-height: 26px;
+}
+.ag-account-dialog .ag-seg button[aria-pressed='true'] {
+    color: var(--ring-color);
+}
+.ag-proxy-choice {
+    border: 1px solid var(--line);
+    padding: 8px 10px;
+    border-radius: 10px;
+}
+.ag-proxy-choice .ag-bar {
+    gap: 6px;
+}
+.ag-add-dialog .ag-proxy-choice select {
+    max-width: min(100%, 260px);
+    min-height: 28px;
+    font-size: 12px;
+    padding: 4px 8px;
+    color: var(--ink);
+    text-overflow: ellipsis;
+}
+.ag-add-dialog .ag-proxy-choice select:disabled {
+    opacity: 1;
+}
+.ag-add-dialog button.ag-more-imports {
+    border-style: dashed;
+    border-radius: 9px;
+    color: var(--ring-muted);
+    padding: 8px 10px;
+    justify-content: space-between;
+    text-align: start;
+}
+.ag-more-imports[aria-expanded='true'] svg {
+    transform: rotate(180deg);
+}
+.ag-import-options {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+}
+.ag-import-options .ag-seg {
+    justify-self: start;
+}
+.ag-import-options textarea {
+    width: 100%;
+    min-height: 58px;
+    font-size: 12px;
+    resize: vertical;
+}
+.ag-import-options .ag-soft {
+    justify-self: end;
+}
+.ag-db-options {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(165px, 100%), 1fr));
+    gap: 8px;
+}
+.ag-db-options button {
+    flex-direction: column;
+    align-items: start;
+    text-align: start;
+    gap: 2px;
+}
+.ag-db-options button[aria-pressed='true'] {
+    border-color: var(--ring-color);
+    background: var(--sel);
+    color: var(--seltext);
+}
+.ag-db-options small {
+    font-size: 11.5px;
+    color: var(--ring-muted);
+}
+.ag-add-state {
+    display: grid;
+    gap: 10px;
+    grid-template-columns: minmax(0, 1fr);
+    border-inline-start: 3px solid var(--ring-color);
+}
+.ag-account-dialog .ag-add-state p {
+    color: var(--ring-muted);
+    user-select: text;
+}
+.ag-add-success {
+    border-inline-start-color: var(--good);
+}
+.ag-add-failed {
+    border-inline-start-color: var(--bad);
+}
+.ag-add-partial,
+.ag-add-cancelled {
+    border-inline-start-color: var(--warning);
+}
+.ag-add-state > :last-child {
+    justify-content: end;
+}
+.ag-login-fallback summary {
+    cursor: pointer;
+    color: var(--seltext);
+}
+.ag-login-fallback > :not(summary) {
+    margin-top: 8px;
+}
+.ag-login-fallback input {
+    font-size: 12px;
+}
+.ag-login-fallback > input {
+    width: 100%;
+}
+@container (max-width: 397px) {
+    .ag-shell .ag-add-dialog .ag-modalcontent {
+        padding: 12px;
+    }
+    .ag-login-card,
+    .ag-import-options,
+    .ag-add-state {
+        padding: 10px;
+    }
+    .ag-login-row .ag-main {
+        flex: 1 0 auto;
+    }
+    .ag-account-dialog .ag-seg button {
+        padding-inline: 6px;
+    }
+    .ag-add-dialog .ag-proxy-choice select {
+        max-width: 58%;
+    }
+}

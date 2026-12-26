@@ -159,7 +159,7 @@ export default function Accounts() {
                                 ))}
                                 <button
                                     className="ag-link ag-small"
-                                    onClick={() => open(row.abnormal ? 'resolve' : 'detail', row)}
+                                    onClick={() => open('quota', row)}
                                 >
                                     {t(row.abnormal ? 'wb.handle' : 'wb.detail')}
                                 </button>

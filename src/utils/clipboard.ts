@@ -16,25 +16,27 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     }
 
     // 2. 回退到传统的 execCommand('copy') 方案
+    const textArea = document.createElement('textarea');
+    const previous = document.activeElement;
     try {
-        const textArea = document.createElement('textarea');
         textArea.value = text;
 
         // 确保 textarea 在页面上不可见，但必须在 DOM 中才能执行 copy
         textArea.style.position = 'fixed';
         textArea.style.left = '-9999px';
         textArea.style.top = '0';
-        document.body.appendChild(textArea);
+        // Elements outside a native modal dialog are inert.
+        (previous?.closest('dialog[open]') ?? document.querySelector('dialog[open]') ?? document.body).appendChild(textArea);
 
         textArea.focus();
         textArea.select();
 
-        const successful = document.execCommand('copy');
-        document.body.removeChild(textArea);
-
-        return successful;
+        return document.execCommand('copy');
     } catch (err) {
         console.error('execCommand 复制失败:', err);
         return false;
+    } finally {
+        textArea.remove();
+        if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
     }
 }

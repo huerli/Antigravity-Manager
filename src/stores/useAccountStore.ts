@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { Account, ActiveClientsStatus, ModelPriorities, ModelAccessRule } from '../types/account';
+import { Account, ActiveClientsStatus, ModelPriorities } from '../types/account';
 import * as accountService from '../services/accountService';
 import {
     sanitizeAccountForCache,
@@ -13,37 +13,22 @@ interface AccountState {
     loading: boolean;
     error: string | null;
 
+    // A failed refresh records the snapshot timestamp. A newer snapshot clears the warning.
+    quotaRequests: Record<string, { pending?: boolean; failedAt?: number; timeout?: boolean }>;
+    accountListFailed: boolean;
+
     // Actions
     fetchAccounts: (silent?: boolean) => Promise<void>;
     fetchCurrentAccount: () => Promise<void>;
     fetchActiveClients: () => Promise<void>;
-    addAccount: (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
-    deleteAccount: (accountId: string) => Promise<void>;
     deleteAccounts: (accountIds: string[]) => Promise<void>;
     switchAccount: (accountId: string, targetIde?: string) => Promise<void>;
     refreshQuota: (accountId: string) => Promise<void>;
     refreshAllQuotas: () => Promise<accountService.RefreshStats>;
-    reorderAccounts: (accountIds: string[]) => Promise<void>;
-
-    // 新增 actions
-    startOAuthLogin: (oauthClientKey?: string, proxyOptions?: accountService.AddAccountProxyOptions) => Promise<void>;
-    completeOAuthLogin: () => Promise<void>;
-    cancelOAuthLogin: () => Promise<void>;
-    importV1Accounts: () => Promise<void>;
     batchImportAccounts: (entries: accountService.ImportAccountEntry[]) => Promise<accountService.BatchImportResult>;
-    importFromDb: () => Promise<void>;
-    importFromCustomDb: (path: string) => Promise<void>;
-    syncAccountFromDb: () => Promise<void>;
     toggleProxyStatus: (accountId: string, enable: boolean, reason?: string) => Promise<void>;
-    clearAccountForbidden: (accountId: string) => Promise<void>;
-    warmUpAccounts: () => Promise<string>;
-    warmUpAccount: (accountId: string) => Promise<string>;
     updateAccountLabel: (accountId: string, label: string) => Promise<void>;
     updateAccountPriority: (accountId: string, priority: number, modelPriorities?: ModelPriorities) => Promise<void>;
-    updateAccountModelAccess: (accountId: string, modelAccess: ModelAccessRule | null) => Promise<void>;
-    updateAccountProjectId: (accountId: string, projectId: string) => Promise<void>;
-    autoFetchAccountProjectId: (accountId: string) => Promise<string>;
-    removeForbiddenModel: (accountId: string, model?: string) => Promise<boolean>;
 }
 
 const ACCOUNTS_CACHE_KEY = 'antigravity_accounts_cache';
@@ -106,6 +91,8 @@ function getActiveClientsStatusDeduped(): Promise<ActiveClientsStatus> {
 
 export const useAccountStore = create<AccountState>((set, get) => ({
     accounts: getInitialAccounts(),
+    quotaRequests: {},
+    accountListFailed: false,
     currentAccount: getInitialCurrentAccount(),
     activeClients: getInitialActiveClients(),
     loading: false,
@@ -125,9 +112,17 @@ export const useAccountStore = create<AccountState>((set, get) => ({
                 localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(sanitizeAccountsForCache(accounts)));
                 localStorage.setItem(ACTIVE_CLIENTS_CACHE_KEY, JSON.stringify(activeClients));
             } catch (_) {}
-            set({ accounts, activeClients, ...(silent ? {} : { loading: false }) });
+            const quotaRequests: AccountState['quotaRequests'] = {};
+            const previous = get().quotaRequests;
+            for (const { id, quota } of accounts) {
+                const request = previous[id];
+                if (request?.pending || (request?.failedAt !== undefined && (quota?.last_updated ?? 0) <= request.failedAt)) {
+                    quotaRequests[id] = request;
+                }
+            }
+            set({ accounts, activeClients, quotaRequests, accountListFailed: false, ...(silent ? {} : { loading: false }) });
         } catch (error) {
-            console.error('[Store] Fetch accounts failed:', error);
+            set({ accountListFailed: true });
             if (!silent) {
                 set({ error: String(error), loading: false });
             }
@@ -164,33 +159,6 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }
     },
 
-    addAccount: async (email: string, refreshToken: string, proxyOptions?: accountService.AddAccountProxyOptions) => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.addAccount(email, refreshToken, proxyOptions);
-            await get().fetchAccounts();
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
-    deleteAccount: async (accountId: string) => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.deleteAccount(accountId);
-            await Promise.all([
-                get().fetchAccounts(),
-                get().fetchCurrentAccount()
-            ]);
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
     deleteAccounts: async (accountIds: string[]) => {
         set({ loading: true, error: null });
         try {
@@ -221,15 +189,26 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }
     },
 
-    refreshQuota: async (accountId: string) => {
-        set({ loading: true, error: null });
+    refreshQuota: async (accountId) => {
+        if (get().quotaRequests[accountId]?.pending) return;
+        const snapshot = get().accounts.find(a => a.id === accountId)?.quota?.last_updated ?? 0;
+        set(s => ({ quotaRequests: { ...s.quotaRequests, [accountId]: { ...s.quotaRequests[accountId], pending: true } } }));
         try {
-            await accountService.fetchAccountQuota(accountId);
-            await get().fetchAccounts();
-            set({ loading: false });
+            const quota = await accountService.fetchAccountQuota(accountId);
+            set(s => ({
+                accounts: s.accounts.map(a => a.id === accountId ? { ...a, quota } : a),
+            }));
+            await get().fetchAccounts(true);
+            set(s => {
+                const quotaRequests = { ...s.quotaRequests };
+                delete quotaRequests[accountId];
+                return { quotaRequests };
+            });
         } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
+            // A rejected refresh can also have changed the account's suspension status.
+            const timeout = /timed?\s*out|超时|逾時/i.test(String(error));
+            set(s => ({ quotaRequests: { ...s.quotaRequests, [accountId]: { failedAt: snapshot, timeout } } }));
+            await get().fetchAccounts(true);
         }
     },
 
@@ -240,83 +219,6 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             await get().fetchAccounts();
             set({ loading: false });
             return stats;
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
-    /**
-     * 重新排序账号列表
-     * 采用乐观更新策略：先更新本地状态再调用后端持久化，以提供流畅的拖拽体验
-     */
-    reorderAccounts: async (accountIds: string[]) => {
-        const { accounts } = get();
-
-        // 创建 ID 到账号的映射
-        const accountMap = new Map(accounts.map(acc => [acc.id, acc]));
-
-        // 按新顺序重建账号数组
-        const reorderedAccounts = accountIds
-            .map(id => accountMap.get(id))
-            .filter((acc): acc is Account => acc !== undefined);
-
-        // 添加未在新顺序中的账号（保持原有顺序）
-        const remainingAccounts = accounts.filter(acc => !accountIds.includes(acc.id));
-        const finalAccounts = [...reorderedAccounts, ...remainingAccounts];
-
-        // 乐观更新本地状态
-        set({ accounts: finalAccounts });
-
-        try {
-            await accountService.reorderAccounts(accountIds);
-        } catch (error) {
-            // 后端失败时回滚到原始顺序
-            console.error('[AccountStore] Reorder accounts failed:', error);
-            set({ accounts });
-            throw error;
-        }
-    },
-
-    startOAuthLogin: async (oauthClientKey?: string, proxyOptions?: accountService.AddAccountProxyOptions) => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.startOAuthLogin(oauthClientKey, proxyOptions);
-            await get().fetchAccounts();
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
-    completeOAuthLogin: async () => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.completeOAuthLogin();
-            await get().fetchAccounts();
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
-    cancelOAuthLogin: async () => {
-        try {
-            await accountService.cancelOAuthLogin();
-            set({ loading: false, error: null });
-        } catch (error) {
-            console.error('[Store] Cancel OAuth failed:', error);
-        }
-    },
-
-    importV1Accounts: async () => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.importV1Accounts();
-            await get().fetchAccounts();
-            set({ loading: false });
         } catch (error) {
             set({ error: String(error), loading: false });
             throw error;
@@ -336,49 +238,6 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }
     },
 
-    importFromDb: async () => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.importFromDb();
-            await Promise.all([
-                get().fetchAccounts(),
-                get().fetchCurrentAccount()
-            ]);
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
-    importFromCustomDb: async (path: string) => {
-        set({ loading: true, error: null });
-        try {
-            await accountService.importFromCustomDb(path);
-            await Promise.all([
-                get().fetchAccounts(),
-                get().fetchCurrentAccount()
-            ]);
-            set({ loading: false });
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        }
-    },
-
-    syncAccountFromDb: async () => {
-        try {
-            const syncedAccount = await accountService.syncAccountFromDb();
-            if (syncedAccount) {
-                console.log('[AccountStore] Account synced from DB:', syncedAccount.email);
-                await get().fetchAccounts();
-                set({ currentAccount: syncedAccount });
-            }
-        } catch (error) {
-            console.error('[AccountStore] Sync from DB failed:', error);
-        }
-    },
-
     toggleProxyStatus: async (accountId: string, enable: boolean, reason?: string) => {
         try {
             await accountService.toggleProxyStatus(accountId, enable, reason);
@@ -386,44 +245,6 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         } catch (error) {
             console.error('[AccountStore] Toggle proxy status failed:', error);
             throw error;
-        }
-    },
-
-    clearAccountForbidden: async (accountId: string) => {
-        try {
-            await accountService.clearAccountForbidden(accountId);
-            await get().fetchAccounts();
-        } catch (error) {
-            console.error('[AccountStore] Clear account forbidden failed:', error);
-            throw error;
-        }
-    },
-
-    warmUpAccounts: async () => {
-        set({ loading: true, error: null });
-        try {
-            const result = await accountService.warmUpAllAccounts();
-            set({ loading: false });
-            return result;
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        } finally {
-            await get().fetchAccounts();
-        }
-    },
-
-    warmUpAccount: async (accountId: string) => {
-        set({ loading: true, error: null });
-        try {
-            const result = await accountService.warmUpAccount(accountId);
-            set({ loading: false });
-            return result;
-        } catch (error) {
-            set({ error: String(error), loading: false });
-            throw error;
-        } finally {
-            await get().fetchAccounts();
         }
     },
 
@@ -479,52 +300,6 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         }));
     },
 
-    updateAccountModelAccess: async (accountId, modelAccess) => {
-        await accountService.updateAccountModelAccess(accountId, modelAccess);
-        set(state => ({
-            accounts: state.accounts.map(account =>
-                account.id === accountId
-                    ? { ...account, model_access: modelAccess || undefined }
-                    : account
-            ),
-            currentAccount:
-                state.currentAccount?.id === accountId
-                    ? { ...state.currentAccount, model_access: modelAccess || undefined }
-                    : state.currentAccount,
-        }));
-    },
-
-    updateAccountProjectId: async (accountId, projectId) => {
-        await accountService.updateAccountProjectId(accountId, projectId);
-        set(state => ({
-            accounts: state.accounts.map(account =>
-                account.id === accountId
-                    ? { ...account, token: { ...account.token, project_id: projectId.trim() || undefined } }
-                    : account
-            ),
-            currentAccount:
-                state.currentAccount?.id === accountId
-                    ? { ...state.currentAccount, token: { ...state.currentAccount.token, project_id: projectId.trim() || undefined } }
-                    : state.currentAccount,
-        }));
-    },
-
-    autoFetchAccountProjectId: async (accountId) => {
-        const projectId = await accountService.autoFetchAccountProjectId(accountId);
-        set(state => ({
-            accounts: state.accounts.map(account =>
-                account.id === accountId
-                    ? { ...account, token: { ...account.token, project_id: projectId.trim() || undefined } }
-                    : account
-            ),
-            currentAccount:
-                state.currentAccount?.id === accountId
-                    ? { ...state.currentAccount, token: { ...state.currentAccount.token, project_id: projectId.trim() || undefined } }
-                    : state.currentAccount,
-        }));
-        return projectId;
-    },
-
     updateAccountLabel: async (accountId: string, label: string) => {
         try {
             await accountService.updateAccountLabel(accountId, label);
@@ -536,29 +311,6 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             set({ accounts: updatedAccounts });
         } catch (error) {
             console.error('[AccountStore] Update label failed:', error);
-            throw error;
-        }
-    },
-
-    removeForbiddenModel: async (accountId: string, model?: string) => {
-        try {
-            const res = await accountService.removeAccountForbiddenModel(accountId, model);
-            // 乐观更新前端状态
-            set(state => ({
-                accounts: state.accounts.map(acc => {
-                    if (acc.id !== accountId) return acc;
-                    if (!model) {
-                        return { ...acc, forbidden_models: [] };
-                    }
-                    const updated = (acc.forbidden_models || []).filter(
-                        m => m.toLowerCase() !== model.toLowerCase()
-                    );
-                    return { ...acc, forbidden_models: updated };
-                }),
-            }));
-            return res;
-        } catch (error) {
-            console.error('[AccountStore] Remove forbidden model failed:', error);
             throw error;
         }
     },

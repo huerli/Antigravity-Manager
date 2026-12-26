@@ -346,16 +346,13 @@ async fn ensure_oauth_flow_prepared(
     // Use mpsc instead of oneshot to allow multiple senders (listener OR manual input)
     let (code_tx, code_rx) = mpsc::channel::<Result<String, String>>(1);
 
-    // Start listeners immediately: even if the user authorizes before clicking "Start OAuth",
-    // the browser can still hit our callback and finish the flow.
-    let app_handle_for_tasks = app_handle.clone();
-
+    // Start listening before returning the URL to the caller.
     if let Some(l4) = ipv4_listener {
         let tx = code_tx.clone();
         let rx = cancel_rx.clone();
         let c_tx = cancel_tx.clone();
         let expected_state = state_str.clone();
-        let app_handle = app_handle_for_tasks.clone();
+        let app_handle = app_handle.clone();
         tokio::spawn(serve_oauth_callback_listener(
             l4,
             expected_state,
@@ -372,7 +369,6 @@ async fn ensure_oauth_flow_prepared(
         let rx = cancel_rx;
         let c_tx = cancel_tx.clone();
         let expected_state = state_str.clone();
-        let app_handle = app_handle_for_tasks;
         tokio::spawn(serve_oauth_callback_listener(
             l6,
             expected_state,
@@ -396,12 +392,6 @@ async fn ensure_oauth_flow_prepared(
             code_tx,
             code_rx: Some(code_rx),
         });
-    }
-
-    // Send event to frontend (for display/copying link)
-    if let Some(h) = app_handle {
-        use tauri::Emitter;
-        let _ = h.emit("oauth-url-generated", &auth_url);
     }
 
     Ok(auth_url)

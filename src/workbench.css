@@ -846,11 +846,6 @@
 .ag-shell .ag-empty svg {
     color: var(--ag-brand);
 }
-.ag-shell .ag-details {
-    display: grid;
-    gap: 12px;
-    min-width: 0;
-}
 .ag-shell .ag-detail {
     display: flex;
     align-items: center;

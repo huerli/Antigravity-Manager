@@ -759,7 +759,6 @@ export {
     extractGemini4Codename,
     isArgonModel,
     isDedicatedG4Group,
-    extractGroupQuotaPercentage,
     type ModelCategory,
     type QuotaModelSelection,
 } from '../utils/modelCategory';

@@ -1,9 +1,9 @@
 import { useEffect, useState, useMemo, type CSSProperties, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
-import { RefreshCw, CodeXml, Blocks, Laptop, Terminal, ChevronRight } from 'lucide-react';
+import { RefreshCw, CodeXml, Blocks, Laptop, Terminal, ChevronRight, Plus } from 'lucide-react';
 import { useAccountStore } from '../../stores/useAccountStore';
-import { describeAccount, models, pct, type Row, type Model } from '../../utils/accountOverview';
+import { describeAccount, pct, type Row, type Model } from '../../utils/accountOverview';
 import {
     extractAccountDisplayName,
     resolveActiveClientAccount,
@@ -14,7 +14,6 @@ import { isTauri } from '../../utils/env';
 import { Dialog, Segments } from '../layout/Workbench';
 import { showToast } from '../common/ToastContainer';
 import AddAccountDialog from './AddAccountDialog';
-import AccountErrorDialog from './AccountErrorDialog';
 import AccountDetailsDialog from './AccountDetailsDialog';
 import DeviceFingerprintDialog from './DeviceFingerprintDialog';
 
@@ -55,23 +54,18 @@ export function Quota({
     row,
     model,
     recommended,
-    label,
-    weekly,
 }: {
     row: Row;
     model: Model;
     recommended?: boolean;
-    label?: string;
-    weekly?: boolean;
 }) {
     const { t } = useTranslation();
-    const value = row[model][weekly ? 'weekly' : '5h'];
+    const value = row[model]['5h']?.percentage ?? null;
     return (
         <div className="ag-quota">
             <div className="ag-pair">
-                {label && <span className="ag-dim">{label}</span>}
                 <b>{pct(value)}</b>
-                {!label && <span className="ag-mobilelabel">{model} 5H</span>}
+                <span className="ag-mobilelabel">{model} 5H</span>
                 {recommended && (
                     <span className={model === 'Gemini' ? 'ag-rec' : 'ag-rec ag-ora'}>{t('wb.suggest')}</span>
                 )}
@@ -88,7 +82,7 @@ export function Quota({
     );
 }
 
-type Action = 'detail' | 'switch' | 'pick' | 'advanced' | 'device' | 'resolve' | 'label';
+type Action = 'detail' | 'switch' | 'pick' | 'quota' | 'device' | 'add' | 'label';
 type Selection = { action: Action; id?: string };
 const clients = ['classic', 'ide', 'agy', 'acp'] as const;
 export function useWorkspace() {
@@ -158,13 +152,13 @@ export function useWorkspace() {
         setSelection(undefined);
         setError('');
     }
-    async function run(fn: () => Promise<unknown>, dismiss = true) {
+    async function run(fn: () => Promise<unknown>) {
         if (busy) return;
         setBusy(true);
         setError('');
         try {
             await fn();
-            if (dismiss) close();
+            close();
             showToast(t('common.success'), 'success');
         } catch (e) {
             if (selection) setError(String(e));
@@ -204,7 +198,10 @@ export function useWorkspace() {
                         <RefreshCw size={15} className={busy ? 'ag-spin' : ''} />
                         <span className="ag-compactlabel">{t('wb.refresh')}</span>
                     </button>
-                    <AddAccountDialog onAdd={store.addAccount} />
+                    <button className="ag-main" onClick={() => open('add')}>
+                        <Plus size={15} />
+                        {t('accounts.add_account')}
+                    </button>
                 </div>
             </div>
         );
@@ -228,7 +225,9 @@ export function useWorkspace() {
         </p>
     );
     const dialog =
-        action === 'pick' ? (
+        action === 'add' ? (
+            <AddAccountDialog onClose={close} onViewQuota={(id) => setSelection({ action: 'quota', id })} />
+        ) : action === 'pick' ? (
             <Dialog title={names[target] + ' · ' + t('wb.pick')} close={close}>
                 <div className="ag-line ag-dim">
                     {t('wb.available')}
@@ -237,9 +236,9 @@ export function useWorkspace() {
                 <div>
                     {choices.map((r) => (
                         <div className="ag-entry" key={r.account.id}>
-                            <Identity row={r} onClick={() => open('detail', r)} />
+                            <Identity row={r} onClick={() => open('quota', r)} />
                             <button onClick={() => open('switch', r)}>
-                                {pct(r.Gemini['5h'])} / {pct(r.Claude['5h'])}
+                                {pct(r.Gemini['5h']?.percentage ?? null)} / {pct(r.Claude['5h']?.percentage ?? null)}
                                 <ChevronRight size={14} />
                             </button>
                         </div>
@@ -247,17 +246,8 @@ export function useWorkspace() {
                 </div>
                 {all}
             </Dialog>
-        ) : !row ? null : action === 'advanced' ? (
-            <AccountDetailsDialog
-                account={row.account}
-                onClose={close}
-                onUpdatePriority={store.updateAccountPriority}
-                onUpdateModelAccess={store.updateAccountModelAccess}
-                onUpdateProjectId={store.updateAccountProjectId}
-                onAutoFetchProjectId={store.autoFetchAccountProjectId}
-            />
-        ) : action === 'resolve' ? (
-            <AccountErrorDialog account={row.account} onClose={close} />
+        ) : !row ? null : action === 'quota' ? (
+            <AccountDetailsDialog key={row.account.id} row={row} onClose={close} />
         ) : action === 'device' ? (
             <DeviceFingerprintDialog account={row.account} onClose={close} />
         ) : action === 'label' ? (
@@ -294,15 +284,11 @@ export function useWorkspace() {
                 </div>
             </Dialog>
         ) : (
-            <Dialog title={t('wb.details')} close={close} busy={busy}>
+            <Dialog title={t('wb.details')} close={close}>
                 <div className="ag-line">
                     <Identity row={row} />
-                    <button
-                        disabled={busy}
-                        title={t('wb.refresh')}
-                        onClick={() => run(() => store.refreshQuota(row.account.id), false)}
-                    >
-                        <RefreshCw size={15} className={busy ? 'ag-spin' : ''} />
+                    <button className={row.abnormal ? 'ag-warn' : 'ag-soft'} onClick={() => open('quota', row)}>
+                        {t(row.abnormal ? 'wb.handle' : 'accounts.details.title')}
                     </button>
                 </div>
                 <div className="ag-line">
@@ -312,35 +298,12 @@ export function useWorkspace() {
                         .map((c) => names[c])
                         .join(' / ') || t('wb.unbound')}
                 </div>
-                {failure}
-                {row.abnormal ? (
-                    <>
-                        <p className="ag-notice">
-                            {row.account.disabled_reason ||
-                                row.account.validation_blocked_reason ||
-                                row.account.proxy_disabled_reason ||
-                                t('wb.abnormal')}
-                        </p>
-                        <button className="ag-warn" disabled={busy} onClick={() => open('resolve', row)}>
-                            {t('wb.handle')}
-                        </button>
-                    </>
-                ) : (
-                    <>
-                        {models.map((m) => (
-                            <div key={m} className="ag-details ag-block">
-                                <b>{m}</b>
-                                <Quota row={row} model={m} label={t('wb.rolling')} />
-                                <Quota row={row} model={m} label={t('wb.week')} weekly />
-                            </div>
-                        ))}
-                        <button className="ag-main" disabled={busy} onClick={() => open('switch', row)}>
+                <fieldset className="ag-bar ag-wrap">
+                    {!row.abnormal && (
+                        <button className="ag-main" onClick={() => open('switch', row)}>
                             {t('wb.change')}
                         </button>
-                    </>
-                )}
-                <fieldset className="ag-bar ag-wrap" disabled={busy}>
-                    <button onClick={() => open('advanced', row)}>{t('wb.advanced')}</button>
+                    )}
                     <button onClick={() => open('label', row)}>{t('wb.tag')}</button>
                     {isTauri() && <button onClick={() => open('device', row)}>{t('wb.device')}</button>}
                 </fieldset>

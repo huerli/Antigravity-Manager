@@ -90,55 +90,6 @@ pub async fn list_accounts(
     Ok(accounts)
 }
 
-/// 手动解除账号的小黑屋限制 (QoS 隔离与冷却)
-#[tauri::command]
-pub async fn release_account_qos_jail(
-    account_id: String,
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-) -> Result<(), String> {
-    let token_manager = {
-        if let Ok(instance_lock) = proxy_state.instance.try_read() {
-            if let Some(instance) = instance_lock.as_ref() {
-                Some(instance.token_manager.clone())
-            } else if let Ok(admin_lock) = proxy_state.admin_server.try_read() {
-                admin_lock
-                    .as_ref()
-                    .map(|a| a.axum_server.token_manager.clone())
-            } else {
-                None
-            }
-        } else if let Ok(admin_lock) = proxy_state.admin_server.try_read() {
-            admin_lock
-                .as_ref()
-                .map(|a| a.axum_server.token_manager.clone())
-        } else {
-            None
-        }
-    };
-
-    if let Some(tm) = token_manager {
-        tm.release_account_qos_jail(&account_id);
-    }
-
-    Ok(())
-}
-
-/// 手动解除账号指定模型的 403 冻结
-#[tauri::command]
-pub async fn remove_account_forbidden_model(
-    app: tauri::AppHandle,
-    account_id: String,
-    model: Option<String>,
-) -> Result<bool, String> {
-    let res =
-        crate::modules::account::remove_account_forbidden_model(&account_id, model.as_deref())?;
-    let _ = crate::commands::proxy::reload_proxy_accounts(
-        app.state::<crate::commands::proxy::ProxyServiceState>(),
-    )
-    .await;
-    Ok(res)
-}
-
 /// 添加账号
 #[tauri::command]
 pub async fn add_account(
@@ -190,25 +141,6 @@ pub async fn batch_import_accounts(
     Ok(result)
 }
 
-/// 删除账号
-/// 删除账号
-#[tauri::command]
-pub async fn delete_account(
-    app: tauri::AppHandle,
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-    account_id: String,
-) -> Result<(), String> {
-    let service = modules::account_service::AccountService::new(
-        crate::modules::integration::SystemManager::Desktop(app.clone()),
-    );
-    service.delete_account(&account_id)?;
-
-    // Reload token pool
-    let _ = crate::commands::proxy::reload_proxy_accounts(proxy_state).await;
-
-    Ok(())
-}
-
 /// 批量删除账号
 #[tauri::command]
 pub async fn delete_accounts(
@@ -231,27 +163,6 @@ pub async fn delete_accounts(
     // Reload token pool
     let _ = crate::commands::proxy::reload_proxy_accounts(proxy_state).await;
 
-    Ok(())
-}
-
-/// 重新排序账号列表
-/// 根据传入的账号ID数组顺序更新账号排列
-#[tauri::command]
-pub async fn reorder_accounts(
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-    account_ids: Vec<String>,
-) -> Result<(), String> {
-    modules::logger::log_info(&format!(
-        "收到账号重排序请求，共 {} 个账号",
-        account_ids.len()
-    ));
-    modules::account::reorder_accounts(&account_ids).map_err(|e| {
-        modules::logger::log_error(&format!("账号重排序失败: {}", e));
-        e
-    })?;
-
-    // Reload pool to reflect new order if running
-    let _ = crate::commands::proxy::reload_proxy_accounts(proxy_state).await;
     Ok(())
 }
 
@@ -446,15 +357,6 @@ pub async fn get_device_profiles(
     modules::get_device_profiles(&account_id)
 }
 
-/// 绑定设备指纹（capture: 采集当前；generate: 生成新指纹），并写入 storage.json
-#[tauri::command]
-pub async fn bind_device_profile(
-    account_id: String,
-    mode: String,
-) -> Result<crate::models::DeviceProfile, String> {
-    modules::bind_device_profile(&account_id, &mode)
-}
-
 /// 预览生成一个指纹（不落盘）
 #[tauri::command]
 pub async fn preview_generate_profile() -> Result<crate::models::DeviceProfile, String> {
@@ -470,26 +372,10 @@ pub async fn bind_device_profile_with_profile(
     modules::bind_device_profile_with_profile(&account_id, profile, Some("generated".to_string()))
 }
 
-/// 将账号已绑定的指纹应用到 storage.json
-#[tauri::command]
-pub async fn apply_device_profile(
-    account_id: String,
-) -> Result<crate::models::DeviceProfile, String> {
-    modules::apply_device_profile(&account_id)
-}
-
 /// 恢复最早的 storage.json 备份（近似“原始”状态）
 #[tauri::command]
 pub async fn restore_original_device() -> Result<String, String> {
     modules::restore_original_device()
-}
-
-/// 列出指纹版本
-#[tauri::command]
-pub async fn list_device_versions(
-    account_id: String,
-) -> Result<modules::account::DeviceProfiles, String> {
-    modules::list_device_versions(&account_id)
 }
 
 /// 按版本恢复指纹
@@ -726,36 +612,38 @@ pub async fn save_config(
 
 // --- OAuth 命令 ---
 
+/// Use the system URI handler without leaving a detached launcher child in the app.
 #[tauri::command]
-pub async fn start_oauth_login(
-    app_handle: tauri::AppHandle,
-    oauth_client_key: Option<String>,
-    proxy_id: Option<String>,
-    strict_proxy: Option<bool>,
-) -> Result<Account, String> {
-    modules::logger::log_info("开始 OAuth 授权流程...");
-    let service = modules::account_service::AccountService::new(
-        crate::modules::integration::SystemManager::Desktop(app_handle.clone()),
-    );
+pub async fn open_account_link(url: tauri::Url) -> Result<(), String> {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return Err("Invalid account URL".into());
+    }
 
-    let proxy_options = crate::proxy::proxy_pool::AddAccountProxyOptions {
-        proxy_id,
-        strict_proxy: strict_proxy.unwrap_or(false),
-    };
-    let mut account = service
-        .start_oauth_login_with_options(oauth_client_key, proxy_options)
-        .await?;
-
-    // 自动触发刷新额度
-    let _ = internal_refresh_account_quota(&app_handle, &mut account).await;
-
-    // Reload token pool
-    let _ = crate::commands::proxy::reload_proxy_accounts(
-        app_handle.state::<crate::commands::proxy::ProxyServiceState>(),
-    )
-    .await;
-
-    Ok(account)
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gio::{AppInfo, AppLaunchContext};
+        tokio::task::spawn_blocking(move || {
+            AppInfo::launch_default_for_uri(url.as_str(), None::<&AppLaunchContext>)
+                .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = tokio::process::Command::new("/usr/bin/open")
+            .arg(url.as_str())
+            .status()
+            .await
+            .map_err(|err| err.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(status.to_string())
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    tauri_plugin_opener::open_url(url.as_str(), None::<String>).map_err(|err| err.to_string())
 }
 
 /// 完成 OAuth 授权（不自动打开浏览器）
@@ -832,41 +720,7 @@ pub async fn submit_oauth_code(
         .await
 }
 
-#[tauri::command]
-pub async fn list_oauth_clients(
-) -> Result<Vec<crate::modules::oauth::OAuthClientDescriptor>, String> {
-    crate::modules::oauth::list_oauth_clients()
-}
-
-#[tauri::command]
-pub async fn get_active_oauth_client() -> Result<String, String> {
-    crate::modules::oauth::get_active_oauth_client_key()
-}
-
-#[tauri::command]
-pub async fn set_active_oauth_client(client_key: String) -> Result<(), String> {
-    crate::modules::oauth::set_active_oauth_client_key(&client_key)
-}
-
 // --- 导入命令 ---
-
-#[tauri::command]
-pub async fn import_v1_accounts(
-    app: tauri::AppHandle,
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-) -> Result<Vec<Account>, String> {
-    let accounts = modules::migration::import_from_v1().await?;
-
-    // 对导入的账号尝试刷新一波
-    for mut account in accounts.clone() {
-        let _ = internal_refresh_account_quota(&app, &mut account).await;
-    }
-
-    // Reload token pool
-    let _ = crate::commands::proxy::reload_proxy_accounts(proxy_state).await;
-
-    Ok(accounts)
-}
 
 #[tauri::command]
 pub async fn import_from_db(
@@ -921,75 +775,6 @@ pub async fn import_custom_db(
     let _ = crate::commands::proxy::reload_proxy_accounts(proxy_state).await;
 
     Ok(account)
-}
-
-#[tauri::command]
-pub async fn sync_account_from_db(
-    app: tauri::AppHandle,
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-) -> Result<Option<Account>, String> {
-    // The CLI stores its login in the system keyring, not an IDE database.
-    let index = modules::account::load_account_index()?;
-    let current_target = index.current_target_ide.as_deref();
-    let is_agy = current_target == Some("agy");
-    let is_acp = modules::integration::is_acp_target(current_target);
-
-    // 1. Read the credential source used by the selected client. For agy/acp, do
-    // not mistake an older file/DB credential for the active client account.
-    let credential = if is_agy {
-        modules::integration::read_from_system_keyring_only().map(|state| state.refresh_token)
-    } else if is_acp {
-        modules::integration::read_acp_credentials().map(|state| state.refresh_token)
-    } else {
-        modules::migration::get_refresh_token_from_db(current_target)
-    };
-    let db_refresh_token = match credential {
-        Ok(token) => token,
-        Err(e) => {
-            modules::logger::log_info(&format!("自动同步跳过: {}", e));
-            return Ok(None);
-        }
-    };
-
-    // 2. 获取 Manager 当前账号
-    let curr_account = modules::account::get_current_account()?;
-
-    // 3. 对比：如果 Refresh Token 相同，说明账号没变，无需导入
-    if let Some(acc) = curr_account {
-        if acc.token.refresh_token == db_refresh_token {
-            // 账号未变，由于已经是周期性任务，我们可以选择性刷新一下配额，或者直接返回
-            // 这里为了节省 API 流量，直接返回
-            return Ok(None);
-        }
-        modules::logger::log_info(&format!("检测到登录凭据变化 ({})，正在同步...", acc.email));
-    } else {
-        modules::logger::log_info("检测到新登录账号，正在自动同步...");
-    }
-
-    // 4. For the CLI, reconcile only the matching managed account; importing
-    // all local sources could select an unrelated IDE account if refresh fails.
-    let mut account = if is_agy || is_acp {
-        modules::account::find_agy_account(modules::account::list_accounts()?, &db_refresh_token)?
-    } else {
-        modules::migration::import_from_db(current_target).await?
-    };
-
-    // 更新 Manager 的当前账号并保留客户端目标，不写回客户端凭据。
-    let account_id = account.id.clone();
-    modules::account::set_current_account_id_with_target(&account_id, current_target)?;
-
-    // 自动触发刷新额度（静默常驻模式下仅本地切换同步，不发送自动配额查询）
-    if !crate::modules::config::is_silent_mode_enabled() {
-        let _ = internal_refresh_account_quota(&app, &mut account).await;
-    }
-
-    // 刷新托盘图标展示
-    crate::modules::tray::update_tray_menus(&app);
-
-    // Reload token pool
-    let _ = crate::commands::proxy::reload_proxy_accounts(proxy_state).await;
-
-    Ok(Some(account))
 }
 
 fn resolve_existing_or_parent(path: &Path) -> Result<PathBuf, String> {
@@ -1481,40 +1266,12 @@ pub async fn toggle_proxy_status(
     Ok(())
 }
 
-/// 清除账号的 403 系统锁及模型级冻结状态并同步内存池
-#[tauri::command]
-pub async fn clear_account_forbidden(
-    app: tauri::AppHandle,
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-    account_id: String,
-) -> Result<(), String> {
-    modules::logger::log_info(&format!("清除账号 403 锁定: {}", account_id));
-
-    // 1. 调用模块清除 403 系统锁
-    modules::account::clear_account_forbidden_lock(&account_id)?;
-
-    // 2. 同步清理内存池状态并重载
-    for tm in proxy_state.active_token_managers().await {
-        tm.prepare_manual_enable(&account_id);
-        tm.reload_account(&account_id)
-            .await
-            .map_err(|e| format!("同步账号失败: {}", e))?;
-    }
-
-    // 3. 更新托盘菜单
-    crate::modules::tray::update_tray_menus(&app);
-
-    Ok(())
-}
-
 /// 预热所有可用账号
-#[tauri::command]
 pub async fn warm_up_all_accounts() -> Result<String, String> {
     modules::quota::warm_up_all_accounts().await
 }
 
 /// 预热指定账号
-#[tauri::command]
 pub async fn warm_up_account(account_id: String) -> Result<String, String> {
     modules::quota::warm_up_account(&account_id).await
 }
@@ -1545,31 +1302,6 @@ pub async fn update_account_priority(
         );
     }
     Ok(())
-}
-
-#[tauri::command]
-pub async fn update_account_project_id(
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-    account_id: String,
-    project_id: Option<String>,
-) -> Result<(), String> {
-    modules::account::update_account_project_id(&account_id, project_id.clone())?;
-    for tm in proxy_state.active_token_managers().await {
-        tm.update_account_project_id(&account_id, project_id.clone());
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn auto_fetch_account_project_id(
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-    account_id: String,
-) -> Result<String, String> {
-    let pid = modules::account::auto_fetch_account_project_id(&account_id).await?;
-    for tm in proxy_state.active_token_managers().await {
-        tm.update_account_project_id(&account_id, Some(pid.clone()));
-    }
-    Ok(pid)
 }
 
 pub(crate) fn normalize_and_validate_account_label(
@@ -1648,59 +1380,6 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
         account_id,
         normalized.unwrap_or_else(|| "已清除".to_string())
     ));
-
-    Ok(())
-}
-
-/// 更新账号模型访问规则 (Fixes #4004)
-#[tauri::command]
-pub async fn update_account_model_access(
-    account_id: String,
-    model_access: Option<crate::models::account::ModelAccessRule>,
-    proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
-) -> Result<(), String> {
-    modules::logger::log_info(&format!(
-        "更新账号模型访问规则: {} -> {:?}",
-        account_id, model_access
-    ));
-
-    // 1. 读取账号文件
-    let data_dir = modules::account::get_data_dir()?;
-    let account_path = data_dir
-        .join("accounts")
-        .join(format!("{}.json", account_id));
-
-    if !account_path.exists() {
-        return Err(format!("账号文件不存在: {}", account_id));
-    }
-
-    let content =
-        std::fs::read_to_string(&account_path).map_err(|e| format!("读取账号文件失败: {}", e))?;
-
-    let mut account_json: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("解析账号文件失败: {}", e))?;
-
-    // 2. 更新 model_access 字段
-    match &model_access {
-        Some(rule) => {
-            account_json["model_access"] =
-                serde_json::to_value(rule).map_err(|e| format!("序列化模型访问规则失败: {}", e))?;
-        }
-        None => {
-            account_json["model_access"] = serde_json::Value::Null;
-        }
-    }
-
-    // 3. 保存到磁盘
-    let json_str = serde_json::to_string_pretty(&account_json)
-        .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(&account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))?;
-
-    // 4. 通知 TokenManager 重新加载该账号
-    crate::proxy::server::trigger_account_reload(&account_id);
-    for tm in proxy_state.active_token_managers().await {
-        let _ = tm.reload_account(&account_id).await;
-    }
 
     Ok(())
 }
