@@ -19,7 +19,7 @@ function BackgroundTaskRunner() {
         // [FIX #3726 & #3958] 仅在用户手动从关闭 (false) 切换为开启 (true) 时触发即时刷新。
         // 定时全量刷新已完全下沉至 Rust 后端常驻调度器 (modules::auto_refresh)：
         // 确保无论在无头模式 (--headless) 还是桌面客户端模式下均能独立且定时执行，
-        // 并彻底消除多前端窗口（如主窗口 + 悬浮窗）并发重复轮询全量配额的问题。
+        // 并彻底消除前端并发重复轮询全量配额的问题。
         const isFirstMount = !hasMountedRef.current;
         hasMountedRef.current = true;
 

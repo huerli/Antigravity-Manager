@@ -65,6 +65,7 @@ function dispatch<T>(action: Action | 'snapshot' | 'catalog' | 'check_instance' 
     return invoke<T>('agy_dispatch', { action, args });
 }
 
+export const loadAgySnapshot = () => dispatch<AgySnapshot>('snapshot', {});
 export const loadCatalog = () => dispatch<AgyCatalog>('catalog', {});
 export const checkInstance = ({ id, binding }: AgyCatalog['accounts'][number]) =>
     dispatch<InstanceResult>('check_instance', { account_id: id, binding });

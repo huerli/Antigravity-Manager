@@ -46,8 +46,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig, // [NEW] Circuit breaker configuration
     #[serde(default)]
-    pub hidden_menu_items: Vec<String>, // Hidden menu item path list
-    #[serde(default)]
     pub cloudflared: CloudflaredConfig, // [NEW] Cloudflared configuration
     #[serde(default)]
     pub lightweight_mode: bool, // [NEW] Lightweight mode: destroy webview on minimize/close to tray
@@ -61,8 +59,6 @@ pub struct AppConfig {
     pub auto_switch_classic_depleted: bool, // [NEW] 兼容旧版开关
     #[serde(default)]
     pub classic_auto_switch: ClassicAutoSwitchConfig, // [NEW] 经典款配额自动热切换配置
-    #[serde(default = "default_tray_click_action")]
-    pub tray_click_action: String, // [NEW] 托盘左键点击行为: "mini" | "main"
     /// 同步更新 WSL 远程环境账号登录状态
     #[serde(default)]
     pub wsl_sync_enabled: bool,
@@ -72,10 +68,6 @@ pub struct AppConfig {
     /// 静默常驻模式：暂停所有后台自动联网探测与轮询，仅保留手动切号与手动刷新
     #[serde(default)]
     pub silent_mode: bool,
-}
-
-fn default_tray_click_action() -> String {
-    "mini".to_string()
 }
 
 fn default_quiet_autostart() -> bool {
@@ -301,7 +293,6 @@ impl AppConfig {
             quota_protection: QuotaProtectionConfig::default(),
             pinned_quota_models: PinnedQuotaModelsConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
-            hidden_menu_items: Vec::new(),
             cloudflared: CloudflaredConfig::default(),
             lightweight_mode: false,
             suggestion_delete_thinking_store: None,
@@ -309,7 +300,6 @@ impl AppConfig {
             dismissed_thinking_cleanup_version: None,
             auto_switch_classic_depleted: false,
             classic_auto_switch: ClassicAutoSwitchConfig::default(),
-            tray_click_action: default_tray_click_action(),
             wsl_sync_enabled: false,
             wsl_custom_home: None,
             silent_mode: false,
@@ -383,20 +373,6 @@ mod tests {
             .remove("refresh_slide_delay_secs");
         let restored: AppConfig = serde_json::from_value(value).unwrap();
         assert!((restored.refresh_slide_delay_secs - 0.2).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn tray_click_action_defaults_to_mini_when_missing() {
-        let mut config = AppConfig::new();
-        config.tray_click_action = "main".to_string();
-        let mut value = serde_json::to_value(&config).unwrap();
-        value.as_object_mut().unwrap().remove("tray_click_action");
-        let restored: AppConfig = serde_json::from_value(value).unwrap();
-        assert_eq!(restored.tray_click_action, "mini");
-
-        let saved = serde_json::to_string(&config).unwrap();
-        let restored: AppConfig = serde_json::from_str(&saved).unwrap();
-        assert_eq!(restored.tray_click_action, "main");
     }
 
     #[test]

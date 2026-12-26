@@ -1,6 +1,6 @@
 # OpenCode Sync Verification Checklist
 
-> Manual test checklist for OpenCode sync feature PR
+> This checklist documents the legacy OpenCode sync UI. The desktop workbench no longer includes the proxy and relay pages. Only the server-side checks apply to this branch.
 
 ## 1. Pre-check
 
@@ -220,7 +220,6 @@ Automated regression checks (from the repository root):
 
 ```sh
 npm run build
-node scripts/test-opencode-profiles.mjs
 cargo test --manifest-path src-tauri/Cargo.toml opencode_sync --lib --locked
 ```
 

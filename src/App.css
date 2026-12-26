@@ -30,28 +30,17 @@ body,
   border: none;
 }
 
-/* Mini 悬浮窗强制全透明，彻底消除直角白边/黑边与滚动条直角，透出真实桌面圆角与阴影 */
-html.mini-window,
-html.mini-window body,
-body.mini-window,
-#root.mini-root,
-html.mini-window #root {
-  background: transparent !important;
-  background-color: transparent !important;
-  overflow: hidden !important;
-}
-
 /* 主窗口浅色与暗色默认背景 */
-html:not(.mini-window) {
+html {
   background-color: #FAFBFC;
 }
 
-html.dark:not(.mini-window) {
+html.dark {
   background-color: #09090b;
 }
 
-/* 全局样式（仅限制非 mini 窗口） */
-body:not(.mini-window) {
+/* 全局样式 */
+body {
   margin: 0;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
     'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
@@ -62,20 +51,9 @@ body:not(.mini-window) {
   background-color: #FAFBFC;
 }
 
-/* LobeHub UI flex center fallback for @lobehub/icons avatar components */
-.lobe-flex {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  line-height: 0 !important;
-}
-.lobe-flex svg {
-  display: block;
-}
-
 /* Dark mode override for root and body strictly */
-html.dark:not(.mini-window),
-.dark body:not(.mini-window) {
+html.dark,
+.dark body {
   background-color: #0b0c0e;
   color: #f4f4f5;
 }

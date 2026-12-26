@@ -25,17 +25,6 @@ export function snapToClosestZoom(val: number): number {
     return closest;
 }
 
-/**
- * The mini overlay (`index.html?mini=1`) is a fixed 360x360 floating panel whose
- * children rely on fixed pixel sizes and `overflow-hidden`. It must never inherit
- * the main window's zoom, otherwise its layout gets clipped.
- */
-export function isMiniWindow(): boolean {
-    if (typeof window === 'undefined') return false;
-    if (window.location.search.includes('mini')) return true;
-    return (window as any).__TAURI_INTERNALS__?.metadata?.currentWindow?.label === 'mini';
-}
-
 export function getStoredZoom(): number {
     if (typeof window === 'undefined') return DEFAULT_ZOOM;
     try {
@@ -54,11 +43,6 @@ export function getStoredZoom(): number {
 
 export function applyZoom(level: number, notify = true): void {
     if (typeof window === 'undefined' || typeof document === 'undefined') {
-        return;
-    }
-
-    // Act narrowly: only the main window participates in UI scaling.
-    if (isMiniWindow()) {
         return;
     }
 

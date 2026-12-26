@@ -1,34 +1,15 @@
 import { create } from 'zustand';
 import { Account, getAccountTier, ModelPriorities } from '../types/account';
-import { PedalCandidate, PedalModeState, PedalTargetModel } from '../types/pedal';
+import type { PedalModeState } from '../types/pedal';
 import { getGroupQuotaSummaries } from '../utils/quotaDisplay';
 import { showToast } from '../components/common/ToastContainer';
-import { buildPedalBoostedModelPriorities } from '../utils/modelPriority';
 import { useAccountStore } from './useAccountStore';
 import { request } from '../utils/request';
 
 const STORAGE_KEY = 'antigravity_pedal_mode_state';
-const SUPPRESS_KEY = 'antigravity_pedal_mode_suppress';
-let dismissedUntil = 0;
 let isProcessing = false;
 
-interface PedalPendingModal {
-    model: PedalTargetModel;
-    modelLabel: string;
-    candidates: PedalCandidate[];
-}
-
 interface PedalModeStore extends PedalModeState {
-    pendingModal: PedalPendingModal | null;
-
-    // Actions
-    checkCandidates: (accounts: Account[]) => void;
-    activatePedalMode: (
-        model: PedalTargetModel,
-        targetIds: string[],
-        accounts: Account[],
-        updatePriority?: (accountId: string, priority: number, modelPriorities?: ModelPriorities) => Promise<void>
-    ) => Promise<void>;
     checkAndAutoRecover: (
         accounts: Account[],
         updatePriority?: (accountId: string, priority: number, modelPriorities?: ModelPriorities) => Promise<void>,
@@ -38,19 +19,8 @@ interface PedalModeStore extends PedalModeState {
         updatePriority?: (accountId: string, priority: number, modelPriorities?: ModelPriorities) => Promise<void>,
         legacyToggle?: (accountId: string, enable: boolean, reason?: string) => Promise<void>
     ) => Promise<void>;
-    dismissModal: () => void;
-    suppressModel: (model: PedalTargetModel) => void;
-    clearSuppress: () => void;
     resetPedalModeState: () => void;
 }
-
-const getStoredSuppress = () => {
-    try {
-        const raw = localStorage.getItem(SUPPRESS_KEY);
-        if (raw) return JSON.parse(raw);
-    } catch (_) {}
-    return { gemini: false, claude: false };
-};
 
 const getStoredState = (): Partial<PedalModeState> => {
     try {
@@ -67,47 +37,7 @@ async function safeClearSessionBindings() {
     } catch (_) {}
 }
 
-function extractCandidate(account: Account, model: PedalTargetModel): PedalCandidate | null {
-    // 排除已被用户主动禁用或处于锁定状态的账号，避免坏号被选为唯一可用账号导致全池瘫痪
-    if (account.proxy_disabled) {
-        return null;
-    }
-
-    const tier = getAccountTier(account);
-    const summaries = getGroupQuotaSummaries(account.quota?.quota_groups, account.quota?.models, tier);
-    const summary = summaries.find(s => s.key === model);
-    if (!summary || !summary.weekly || summary.weekly.percentage === undefined || !summary.weekly.resetTime) {
-        return null;
-    }
-
-    const pct = summary.weekly.percentage;
-    const resetTimeStr = summary.weekly.resetTime;
-    const resetTimestamp = Date.parse(resetTimeStr);
-    if (isNaN(resetTimestamp)) return null;
-
-    const diffHours = (resetTimestamp - Date.now()) / (3600 * 1000);
-
-    // 触发条件：周配额 > 5% 且距离重置小于 24 小时
-    if (pct > 5 && diffHours > 0 && diffHours <= 24) {
-        const rawBadge = summary.dynamicLabel || summary.defaultLabel;
-        const cleanBadge = rawBadge.replace(/\s*\/\s*GPT$/i, '');
-        return {
-            accountId: account.id,
-            accountName: account.custom_label || account.name || account.email,
-            email: account.email,
-            model,
-            modelBadge: cleanBadge,
-            supportedModels: summary.supportedModels,
-            percentage: pct,
-            resetTime: resetTimeStr,
-            hoursLeft: diffHours,
-        };
-    }
-    return null;
-}
-
 export const usePedalModeStore = create<PedalModeStore>((set, get) => {
-    const initialSuppress = getStoredSuppress();
     const initialState = getStoredState();
 
     return {
@@ -118,117 +48,6 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
         originalModelPriorities: initialState.originalModelPriorities || {},
         snapshotDisabledIds: initialState.snapshotDisabledIds || [],
         temporarilyDisabledIds: initialState.temporarilyDisabledIds || [],
-        suppressNotice: initialSuppress,
-        pendingModal: null,
-
-        checkCandidates: (accounts: Account[]) => {
-            const state = get();
-            if (state.active || state.pendingModal) {
-                // 如果已激活或弹窗已在展示中，不重复触发检查
-                return;
-            }
-
-            // 用户若在过去 2 小时内点击了“暂不启动”，不重复打扰
-            if (Date.now() < dismissedUntil) {
-                return;
-            }
-
-            // 1. 优先检测 Gemini
-            if (!state.suppressNotice.gemini) {
-                const geminiCandidates: PedalCandidate[] = [];
-                for (const acc of accounts) {
-                    const c = extractCandidate(acc, 'gemini');
-                    if (c) geminiCandidates.push(c);
-                }
-                if (geminiCandidates.length > 0) {
-                    set({
-                        pendingModal: {
-                            model: 'gemini',
-                            modelLabel: 'Gemini',
-                            candidates: geminiCandidates,
-                        },
-                    });
-                    return;
-                }
-            }
-
-            // 2. 检测 Claude
-            if (!state.suppressNotice.claude) {
-                const claudeCandidates: PedalCandidate[] = [];
-                for (const acc of accounts) {
-                    const c = extractCandidate(acc, 'claude');
-                    if (c) claudeCandidates.push(c);
-                }
-                if (claudeCandidates.length > 0) {
-                    set({
-                        pendingModal: {
-                            model: 'claude',
-                            modelLabel: 'Claude',
-                            candidates: claudeCandidates,
-                        },
-                    });
-                }
-            }
-        },
-
-        activatePedalMode: async (model, targetIds, accounts, updatePriority) => {
-            if (!targetIds || targetIds.length === 0) {
-                return;
-            }
-            const targetSet = new Set(targetIds);
-            const originalPriorities: Record<string, number> = {};
-            const originalModelPriorities: Record<string, ModelPriorities> = {};
-
-            for (const acc of accounts) {
-                if (targetSet.has(acc.id)) {
-                    originalPriorities[acc.id] = typeof acc.priority === 'number' ? acc.priority : 50;
-                    originalModelPriorities[acc.id] = acc.model_priorities ? { ...acc.model_priorities } : {};
-                }
-            }
-
-            const priorityUpdater = updatePriority || (async (id: string, p: number, mp?: ModelPriorities) => {
-                const { updateAccountPriority } = useAccountStore.getState();
-                if (updateAccountPriority) await updateAccountPriority(id, p, mp);
-            });
-
-            // 批量将目标账号对应模型族设置为最高调度优先级（priority = 1），保留另一模型族及其单模型原优先级，绝不挂起其他正常账号
-            for (const id of targetIds) {
-                try {
-                    const origP = originalPriorities[id] ?? 50;
-                    const origMp = originalModelPriorities[id] || {};
-                    const boostedMp = buildPedalBoostedModelPriorities(origP, origMp, model);
-                    await priorityUpdater(id, 1, boostedMp);
-                } catch (e) {
-                    console.error('[PedalMode] Failed to boost account priority:', id, e);
-                }
-            }
-
-            // 自动清除既有会话粘性映射，使正在进行的旧对话在下一次发消息时立即切换至待蹬账号
-            await safeClearSessionBindings();
-
-            const newState: PedalModeState = {
-                active: true,
-                targetModel: model,
-                targetAccountIds: targetIds,
-                originalPriorities,
-                originalModelPriorities,
-                snapshotDisabledIds: [],
-                temporarilyDisabledIds: [],
-                suppressNotice: get().suppressNotice,
-            };
-
-            try {
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(newState));
-            } catch (_) {}
-
-            set({
-                ...newState,
-                pendingModal: null,
-            });
-
-            showToast(`🚴 已启动“蹬额度模式”(${model.toUpperCase()})，已将 ${targetIds.length} 个临期账号设为最高调度优先级`);
-        },
-
         checkAndAutoRecover: async (accounts, updatePriority, legacyToggle) => {
             if (isProcessing) return;
             const state = get();
@@ -447,37 +266,8 @@ export const usePedalModeStore = create<PedalModeStore>((set, get) => {
                 originalModelPriorities: {},
                 snapshotDisabledIds: [],
                 temporarilyDisabledIds: [],
-                pendingModal: null,
             });
             showToast('已重置蹬额度模式状态');
-        },
-
-        dismissModal: () => {
-            // 暂不启动时设置 2 小时静默窗口，避免频繁打扰
-            dismissedUntil = Date.now() + 2 * 3600 * 1000;
-            set({ pendingModal: null });
-        },
-
-        suppressModel: (model: PedalTargetModel) => {
-            const current = get().suppressNotice;
-            const updated = { ...current, [model]: true };
-            try {
-                localStorage.setItem(SUPPRESS_KEY, JSON.stringify(updated));
-            } catch (_) {}
-            set({
-                suppressNotice: updated,
-                pendingModal: null,
-            });
-            showToast(`已设置为不再提示 ${model.toUpperCase()} 模型的蹬额度提醒`);
-        },
-
-        clearSuppress: () => {
-            const reset = { gemini: false, claude: false };
-            try {
-                localStorage.removeItem(SUPPRESS_KEY);
-            } catch (_) {}
-            set({ suppressNotice: reset });
-            showToast('已重置“不再提示”偏好');
         },
     };
 });

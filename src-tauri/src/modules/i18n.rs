@@ -581,7 +581,6 @@ pub struct TrayTexts {
     pub switch_next: String,
     pub refresh_current: String,
     pub show_window: String,
-    pub mini_view: String,
     pub quit: String,
     pub no_account: String,
     pub unknown_quota: String,
@@ -591,7 +590,7 @@ pub struct TrayTexts {
 
 /// Load translations from JSON
 fn load_translations(lang: &str) -> HashMap<String, String> {
-    // Map every language the frontend supports (see src/i18n.ts / navbar/constants.ts)
+    // Map every language the frontend supports (see src/i18n.ts)
     // so the tray menu follows the in-app language switch. Unknown codes fall back to
     // English, matching the frontend's fallbackLng.
     let json_content = match lang {
@@ -650,10 +649,6 @@ pub fn get_tray_texts(lang: &str) -> TrayTexts {
             .get("show_window")
             .cloned()
             .unwrap_or_else(|| "Show Main Window".to_string()),
-        mini_view: t
-            .get("mini_view")
-            .cloned()
-            .unwrap_or_else(|| "Mini View".to_string()),
         quit: t
             .get("quit")
             .cloned()

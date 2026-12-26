@@ -2,7 +2,7 @@
 //!
 //! 在后端常驻轮询协程中消费 `auto_refresh` 与 `refresh_interval` 配置，
 //! 确保无论在无头模式 (`--headless`) 还是 GUI 模式下均能独立且定时地刷新账号配额；
-//! 同时收敛全局定时刷新权威来源，避免多前端窗口（如主窗口 + 悬浮窗）并发重复轮询。
+//! 定时刷新由后端统一管理，避免前端重复轮询。
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;

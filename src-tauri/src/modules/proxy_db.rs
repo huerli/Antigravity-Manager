@@ -3471,38 +3471,32 @@ pub fn get_logs_count() -> Result<u64, String> {
     Ok(count)
 }
 
-/// Get count of logs matching search filter
-/// filter: search text to match in url, method, model, or status
-/// errors_only: if true, only count logs with error status (excluding 101 Switching Protocols and 2xx/3xx)
-pub fn get_logs_count_filtered(filter: &str, errors_only: bool) -> Result<u64, String> {
-    let conn = connect_db()?;
-
-    let filter_pattern = format!("%{}%", filter);
-
-    let sql = if errors_only {
-        "SELECT COUNT(*) FROM request_logs WHERE status != 101 AND (status < 200 OR status >= 400)"
+// Counts and pages must use the same status rules, including WebSocket upgrades.
+fn log_filter(filter: &str, errors_only: bool) -> (&'static str, Option<String>) {
+    if errors_only {
+        ("WHERE status != 101 AND (status < 200 OR status >= 400)", None)
+    } else if filter == "status:success" {
+        ("WHERE status = 101 OR (status >= 200 AND status < 400)", None)
     } else if filter.is_empty() {
-        "SELECT COUNT(*) FROM request_logs"
+        ("", None)
     } else {
-        "SELECT COUNT(*) FROM request_logs WHERE
-            (url LIKE ?1 OR method LIKE ?1 OR model LIKE ?1 OR CAST(status AS TEXT) LIKE ?1 OR account_email LIKE ?1)"
-    };
-
-    let count: u64 = if filter.is_empty() && !errors_only {
-        conn.query_row(sql, [], |row| row.get(0))
-    } else if errors_only {
-        conn.query_row(sql, [], |row| row.get(0))
-    } else {
-        conn.query_row(sql, [&filter_pattern], |row| row.get(0))
+        (
+            "WHERE url LIKE :search OR method LIKE :search OR model LIKE :search
+                OR CAST(status AS TEXT) LIKE :search OR account_email LIKE :search
+                OR client_ip LIKE :search OR session_id LIKE :search",
+            Some(format!("%{filter}%")),
+        )
     }
-    .map_err(|e| e.to_string())?;
-
-    Ok(count)
 }
 
-/// Get logs with search filter and pagination
-/// filter: search text to match in url, method, model, or status
-/// errors_only: if true, only return logs with error status (excluding 101 Switching Protocols and 2xx/3xx)
+pub fn get_logs_count_filtered(filter: &str, errors_only: bool) -> Result<u64, String> {
+    let conn = connect_db()?;
+    let (predicate, search) = log_filter(filter, errors_only);
+    let sql = format!("SELECT COUNT(*) FROM request_logs {predicate}");
+    conn.query_row(&sql, rusqlite::params_from_iter(search), |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+
 pub fn get_logs_filtered(
     filter: &str,
     errors_only: bool,
@@ -3510,64 +3504,27 @@ pub fn get_logs_filtered(
     offset: usize,
 ) -> Result<Vec<ProxyRequestLog>, String> {
     let conn = connect_db()?;
-
-    let filter_pattern = format!("%{}%", filter);
-
-    let sql = if errors_only {
+    let (predicate, search) = log_filter(filter, errors_only);
+    let sql = format!(
         "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
                 NULL as request_body, NULL as upstream_request_body, NULL as response_body,
                 input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
                 NULL as request_headers, NULL as upstream_request_headers, response_headers,
                 session_id, upstream_model
-         FROM request_logs
-         WHERE status != 101 AND (status < 200 OR status >= 400)
+         FROM request_logs {predicate}
          ORDER BY timestamp DESC
-         LIMIT ?1 OFFSET ?2"
-    } else if filter.is_empty() {
-        "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
-                NULL as request_body, NULL as upstream_request_body, NULL as response_body,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
-                NULL as request_headers, NULL as upstream_request_headers, response_headers,
-                session_id, upstream_model
-         FROM request_logs
-         ORDER BY timestamp DESC
-         LIMIT ?1 OFFSET ?2"
-    } else {
-        "SELECT id, timestamp, method, url, status, duration, model, substr(error, 1, 1024),
-                NULL as request_body, NULL as upstream_request_body, NULL as response_body,
-                input_tokens, output_tokens, cached_tokens, reasoning_tokens, account_email, mapped_model, protocol, client_ip, username,
-                NULL as request_headers, NULL as upstream_request_headers, response_headers,
-                session_id, upstream_model
-         FROM request_logs
-         WHERE (url LIKE ?3 OR method LIKE ?3 OR model LIKE ?3 OR CAST(status AS TEXT) LIKE ?3 OR account_email LIKE ?3 OR client_ip LIKE ?3 OR session_id LIKE ?3)
-         ORDER BY timestamp DESC
-         LIMIT ?1 OFFSET ?2"
-    };
-
-    let logs: Vec<ProxyRequestLog> = if filter.is_empty() && !errors_only {
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let logs_iter = stmt
-            .query_map([limit, offset], map_request_log_row)
-            .map_err(|e| e.to_string())?;
-        logs_iter.filter_map(|r| r.ok()).collect()
-    } else if errors_only {
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let logs_iter = stmt
-            .query_map([limit, offset], map_request_log_row)
-            .map_err(|e| e.to_string())?;
-        logs_iter.filter_map(|r| r.ok()).collect()
-    } else {
-        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-        let logs_iter = stmt
-            .query_map(
-                rusqlite::params![limit, offset, filter_pattern],
-                map_request_log_row,
-            )
-            .map_err(|e| e.to_string())?;
-        logs_iter.filter_map(|r| r.ok()).collect()
-    };
-
-    Ok(logs)
+         LIMIT :limit OFFSET :offset"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut params: Vec<(&str, &dyn rusqlite::ToSql)> =
+        vec![(":limit", &limit), (":offset", &offset)];
+    if let Some(value) = &search {
+        params.push((":search", value));
+    }
+    let rows = stmt
+        .query_map(params.as_slice(), map_request_log_row)
+        .map_err(|e| e.to_string())?;
+    Ok(rows.filter_map(Result::ok).collect())
 }
 
 /// Stream all logs directly to a JSON file without loading the entire table into memory.

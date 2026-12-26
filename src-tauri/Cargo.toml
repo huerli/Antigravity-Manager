@@ -28,7 +28,7 @@ path = "src/bin/server.rs"
 tauri-build = { version = "^2.2.5", features = [] }
 
 [dependencies]
-tauri = { version = "^2.2.5", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri = { version = "^2.12.7", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -73,7 +73,6 @@ bytes = "1.5"                       # SSE 字节操作
 libc = "0.2"
 tracing-appender = "0.2.4"
 tracing-log = "0.2.0"
-tauri-plugin-process = "2"
 toolbox-updater = { path = "../../shared/toolbox-updater" }
 sha2 = "0.10"
 toml = "0.8"

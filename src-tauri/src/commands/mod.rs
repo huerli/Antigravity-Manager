@@ -10,10 +10,6 @@ pub mod proxy;
 pub mod autostart;
 // 导出 cloudflared 命令
 pub mod cloudflared;
-// 导出 security 命令 (IP 监控)
-pub mod security;
-// 导出 proxy_pool 命令
-pub mod proxy_pool;
 // 导出 user_token 命令
 pub mod user_token;
 // 导出 patch 命令
@@ -275,8 +271,6 @@ pub async fn switch_account(
         .switch_account(&account_id, target_ide.as_deref())
         .await?;
 
-    // 清除 MiniView 临时选中的托盘账号，让状态栏跟随最新切换的活动账号 (Fixes #4048)
-    crate::modules::tray::set_tray_selected_account_id(None);
     // 同步托盘
     crate::modules::tray::update_tray_menus(&app);
 
@@ -567,16 +561,8 @@ pub async fn save_config(
         tracing::warn!("Failed to apply internal error log retention: {}", e);
     }
 
-    // 通知所有窗口配置已更新，并跨窗口广播主题与语言变更
+    // The tray and main window both consume the saved configuration.
     let _ = app.emit("config://updated", ());
-    let _ = app.emit(
-        "app://theme-changed",
-        serde_json::json!({ "theme": config.theme.clone() }),
-    );
-    let _ = app.emit(
-        "app://language-changed",
-        serde_json::json!({ "language": config.language.clone() }),
-    );
 
     // 同步全局内存配置（无论反代服务当前是否处于运行状态）
     crate::modules::hub_version::update_hub_fingerprint(
@@ -1293,33 +1279,6 @@ pub async fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
     let app_handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         let _ = crate::modules::lightweight::exit_lightweight_mode(&app_handle);
-        let _ = app_handle.emit("tray://show-window", ());
-    });
-    Ok(())
-}
-
-/// 从迷你悬浮窗或其他入口原子化安全切换回主控制台窗口
-#[tauri::command]
-pub async fn switch_to_main_window(app: tauri::AppHandle) -> Result<(), String> {
-    // 统一调度到操作系统主线程执行窗口唤起与收起，消除跨线程 AppKit/Win32 冲突与 0-可见窗口悬空死锁 (Fixes #3744)
-    let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let _ = crate::modules::lightweight::exit_lightweight_mode(&app_handle);
-        let _ = app_handle.emit("tray://show-window", ());
-
-        if !crate::modules::tray::is_mini_view_pinned() {
-            crate::modules::tray::hide_mini_window(&app_handle);
-        }
-    });
-    Ok(())
-}
-
-/// 呼出/切换迷你悬浮窗（从主控制台导航栏或其他入口调用）
-#[tauri::command]
-pub async fn show_mini_view(app: tauri::AppHandle) -> Result<(), String> {
-    let app_handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        crate::modules::tray::handle_tray_click(&app_handle, None);
     });
     Ok(())
 }
@@ -1750,90 +1709,6 @@ pub async fn update_account_model_access(
 // Token Statistics Commands
 // ============================================================================
 
-pub use crate::modules::token_stats::{AccountTokenStats, TokenStatsAggregated, TokenStatsSummary};
-
-#[tauri::command]
-pub async fn get_token_stats_minute(
-    minutes: i64,
-    step_minutes: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_minute_stats(minutes, step_minutes, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_hourly(
-    hours: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_hourly_stats(hours, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_daily(
-    days: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_daily_stats(days, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_weekly(
-    weeks: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<TokenStatsAggregated>, String> {
-    crate::modules::token_stats::get_weekly_stats(weeks, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_by_account(
-    hours: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<AccountTokenStats>, String> {
-    crate::modules::token_stats::get_account_stats(hours, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_summary(
-    hours: i64,
-    start_ts: Option<i64>,
-) -> Result<TokenStatsSummary, String> {
-    crate::modules::token_stats::get_summary_stats(hours, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_by_model(
-    hours: i64,
-    view_mode: Option<String>,
-    start_ts: Option<i64>,
-) -> Result<Vec<crate::modules::token_stats::ModelTokenStats>, String> {
-    crate::modules::token_stats::get_model_stats(hours, view_mode.as_deref(), start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_model_trend_minute(
-    minutes: i64,
-    step_minutes: i64,
-    view_mode: Option<String>,
-    start_ts: Option<i64>,
-) -> Result<Vec<crate::modules::token_stats::ModelTrendPoint>, String> {
-    crate::modules::token_stats::get_model_trend_minute(
-        minutes,
-        step_minutes,
-        view_mode.as_deref(),
-        start_ts,
-    )
-}
-
-#[tauri::command]
-pub async fn get_token_stats_model_trend_hourly(
-    hours: i64,
-    view_mode: Option<String>,
-    start_ts: Option<i64>,
-) -> Result<Vec<crate::modules::token_stats::ModelTrendPoint>, String> {
-    crate::modules::token_stats::get_model_trend_hourly(hours, view_mode.as_deref(), start_ts)
-}
-
 #[tauri::command]
 pub async fn get_token_stats_model_trend_daily(
     days: i64,
@@ -1841,56 +1716,6 @@ pub async fn get_token_stats_model_trend_daily(
     start_ts: Option<i64>,
 ) -> Result<Vec<crate::modules::token_stats::ModelTrendPoint>, String> {
     crate::modules::token_stats::get_model_trend_daily(days, view_mode.as_deref(), start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_account_trend_minute(
-    minutes: i64,
-    step_minutes: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<crate::modules::token_stats::AccountTrendPoint>, String> {
-    crate::modules::token_stats::get_account_trend_minute(minutes, step_minutes, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_account_trend_hourly(
-    hours: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<crate::modules::token_stats::AccountTrendPoint>, String> {
-    crate::modules::token_stats::get_account_trend_hourly(hours, start_ts)
-}
-
-#[tauri::command]
-pub async fn get_token_stats_account_trend_daily(
-    days: i64,
-    start_ts: Option<i64>,
-) -> Result<Vec<crate::modules::token_stats::AccountTrendPoint>, String> {
-    crate::modules::token_stats::get_account_trend_daily(days, start_ts)
-}
-
-#[tauri::command]
-pub async fn query_transit_info(url: String, key: String) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let response = client
-        .get(&url)
-        .bearer_auth(key)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let status = response.status();
-    let text = response.text().await.map_err(|e| e.to_string())?;
-
-    if status.is_success() {
-        Ok(text)
-    } else {
-        Err(format!("HTTP {}: {}", status, text))
-    }
 }
 
 /// 优雅关闭网关服务并退出应用
@@ -1948,33 +1773,6 @@ pub async fn exit_app(app: tauri::AppHandle) -> Result<(), String> {
         std::process::exit(0);
     });
     Ok(())
-}
-
-#[tauri::command]
-pub fn set_mini_view_pinned(pinned: bool) {
-    crate::modules::tray::set_mini_view_pinned(pinned);
-}
-
-#[tauri::command]
-pub fn is_mini_view_pinned() -> bool {
-    crate::modules::tray::is_mini_view_pinned()
-}
-
-#[tauri::command]
-pub fn set_mini_view_active(active: bool) {
-    crate::modules::tray::set_mini_view_active(active);
-}
-
-/// 安全收起/关闭迷你悬浮窗
-#[tauri::command]
-pub fn hide_mini_view(app: tauri::AppHandle) {
-    crate::modules::tray::hide_mini_window(&app);
-}
-
-#[tauri::command]
-pub fn update_tray_for_account(app: tauri::AppHandle, account_id: Option<String>) {
-    crate::modules::tray::set_tray_selected_account_id(account_id);
-    crate::modules::tray::update_tray_menus(&app);
 }
 
 #[cfg(test)]

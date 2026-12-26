@@ -36,9 +36,8 @@ Notes:
 - Health may remain open depending on the selected mode.
 
 ## Validation
-1) Set `proxy.auth_mode=all_except_health` and `proxy.api_key` in the UI (`src/pages/ApiProxy.tsx`).
-   - UI: [`src/pages/ApiProxy.tsx`](../../src/pages/ApiProxy.tsx)
-2) Start the proxy.
+1) Set `ABV_AUTH_MODE=all_except_health` and provide a temporary `ABV_API_KEY` in an isolated test environment.
+2) Start the standalone server with `antigravity-server --host 127.0.0.1`.
 3) Verify:
    - `GET /healthz` succeeds without auth.
    - Other endpoints (e.g. `POST /v1/messages`) return 401 without auth and succeed with the header.

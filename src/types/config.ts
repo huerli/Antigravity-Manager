@@ -395,7 +395,6 @@ export interface AppConfig {
     update_check_interval?: number; // 更新检查间隔（小时）
     update_channel?: 'stable' | 'beta'; // 更新通道：正式版 vs 预览版
     accounts_page_size?: number; // 账号列表每页显示数量,默认 0 表示自动计算
-    hidden_menu_items?: string[]; // 隐藏的菜单项路径列表
     scheduled_warmup: ScheduledWarmupConfig;
     quota_protection: QuotaProtectionConfig; // [NEW] 配额保护配置
     pinned_quota_models: PinnedQuotaModelsConfig; // [NEW] 配额关注列表
@@ -403,7 +402,6 @@ export interface AppConfig {
     proxy: ProxyConfig;
     cloudflared: CloudflaredConfig; // [NEW] Cloudflared 配置
     lightweight_mode?: boolean; // [NEW] 轻量模式：关闭到托盘时释放 WebView
-    tray_click_action?: 'mini' | 'main'; // [NEW] 托盘左键点击行为：'mini' 为弹出悬浮窗，'main' 为直接打开主控制台
     suggestion_delete_thinking_store?: boolean; // [NEW] 建议删除历史思考块缓存开关
     thinking_cleanup_dismissed?: boolean; // [NEW] 用户是否已确认/忽略该建议
     dismissed_thinking_cleanup_version?: string; // [NEW] 用户已确认或忽略建议的目标版本号

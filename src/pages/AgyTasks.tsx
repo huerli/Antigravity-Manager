@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Activity, Play, RefreshCw, Settings2, Square, Terminal } from 'lucide-react';
+import { Dialog } from '../components/layout/Workbench';
+import { Plus, Activity, Play, RefreshCw, Settings2, Square, Terminal } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import ModalDialog from '../components/common/ModalDialog';
-import { CopyButton, InstanceState, input, danger, dangerButton, muted, panel, primary, secondary } from '../components/agy/Controls';
+import { CopyButton, InstanceState, input, danger, muted, panel, primary, secondary } from '../components/agy/Controls';
 import NewTask from '../components/agy/NewTask';
 import SettingsDrawer from '../components/agy/SettingsDrawer';
 import { TaskDetails, TaskList } from '../components/agy/TaskHistory';
@@ -10,12 +11,13 @@ import { useAgyTasks } from '../hooks/useAgyTasks';
 import { cn } from '../utils/cn';
 
 type Confirmation = { action: 'stop' } | { action: 'clear'; instance?: string | null } | { action: 'cancel'; id: string };
-const tabs = ['new', 'list', 'output'] as const;
+const tabs = ['list', 'output'] as const;
 
 export function Component() {
     const { t } = useTranslation();
     const { snapshot: data, instance, switchInstance, switching, error, busy, refresh, id, select, run } = useAgyTasks();
-    const [tab, setTab] = useState<typeof tabs[number]>('new');
+    const [tab, setTab] = useState<typeof tabs[number]>('list');
+    const [creating,setCreating]=useState(false);
     const [drawer, setDrawer] = useState(false);
     const [confirm, setConfirm] = useState<Confirmation>();
     const [failure, setFailure] = useState('');
@@ -67,10 +69,20 @@ export function Component() {
 
     return (
         <div className="h-full overflow-y-auto text-gray-900 dark:text-base-content text-xs">
-            <div className="flex flex-col h-full min-h-[430px] w-full gap-2.5 px-3 sm:px-5 pt-1 pb-2.5">
+            <div className="flex flex-col h-full min-h-[500px] w-full gap-2.5 px-[var(--pad)] pb-4">
+                <div className="ag-ui ag-head">
+                    <h1>{t('nav.agy')}</h1>
+                    <div className="ag-bar">
+                        <button className="ag-soft" disabled={!ready || busy} onClick={()=>setCreating(true)}><Plus size={14}/>{t('agy.new')}</button>
+                        <button className={enabled ? 'ag-red' : 'ag-main'} disabled={busy}
+                            onClick={() => enabled ? setConfirm({ action: 'stop' }) : configure()}>
+                            {enabled ? <Square size={12} /> : <Play size={12} />}
+                            {t(enabled ? 'agy.stop' : 'agy.startScheduler')}
+                        </button>
+                    </div>
+                </div>
                 <header className={cn(panel, 'flex items-center justify-between flex-wrap gap-x-3 gap-y-2 px-3.5 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)]')}>
                     <div className="flex items-center flex-wrap gap-x-2.5 gap-y-1.5 min-w-0">
-                        <h1 className="text-[15px] font-semibold tracking-tight text-gray-900 dark:text-base-content">{t('agy.title')}</h1>
                         <span className={cn(
                             'inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border shrink-0',
                             running
@@ -125,11 +137,6 @@ export function Component() {
                         <button type="button" className={secondary} disabled={busy} onClick={configure}>
                             <Settings2 size={14} />{t('agy.settings')}
                         </button>
-                        <button type="button" className={enabled ? dangerButton : primary} disabled={busy}
-                            onClick={() => enabled ? setConfirm({ action: 'stop' }) : configure()}>
-                            {enabled ? <Square size={12} className="fill-current" /> : <Play size={12} className="fill-current" />}
-                            {t(enabled ? 'agy.stop' : 'agy.startScheduler')}
-                        </button>
                     </div>
                 </header>
                 {running && blocked && !warning && <div className={cn(danger, 'flex flex-wrap items-center gap-2')}>
@@ -137,22 +144,22 @@ export function Component() {
                     <button className={secondary} onClick={configure}>{t('agy.manage')}</button>
                 </div>}
                 {warning && <p className={cn(danger, 'max-h-20 overflow-auto shrink-0')} role="alert">{warning}</p>}
-                <div className="grid grid-cols-3 gap-1 min-[860px]:hidden">
+                <div className="grid grid-cols-2 gap-1 min-[860px]:hidden">
                     {tabs.map(key => <button key={key} className={tab === key ? primary : secondary} aria-pressed={tab === key}
                         onClick={() => setTab(key)}>{t('agy.' + key)}</button>)}
                 </div>
-                <div className="flex-1 grid gap-2.5 min-h-0 min-[860px]:grid-cols-[clamp(320px,25vw,480px)_minmax(0,1fr)] grid-rows-1">
+                <div className="flex-1 grid gap-2.5 min-h-0 min-[860px]:grid-cols-[clamp(270px,25vw,400px)_minmax(0,1fr)] grid-rows-1">
                     <div className={cn('flex flex-col min-w-0 min-h-0 gap-2.5', tab === 'output' && 'max-[859px]:hidden')}>
-                        <div className={cn(panel, 'overflow-auto min-[860px]:max-h-[75%] shrink-0 max-h-full', tab !== 'new' && 'max-[859px]:hidden')}>
+                        {creating && <Dialog title={t('agy.new')} close={()=>setCreating(false)} busy={busy}>
                             <NewTask key={current?.account_id} instance={instance} root={current?.project || settings.root} ready={ready} busy={busy} run={run}
-                                submitted={() => setTab('output')} configure={configure} />
-                        </div>
+                                submitted={() => {setTab('output'); setCreating(false)}} configure={()=>{setCreating(false);configure()}} />
+                        </Dialog>}
                         <section className={cn(panel, 'flex-1 flex flex-col min-h-0 overflow-hidden', tab !== 'list' && 'max-[859px]:hidden')}>
                             <TaskList key={current?.account_id} jobs={jobs} busy={busy} selected={id} select={view} clear={() => setConfirm({ action: 'clear', instance })} />
                         </section>
                     </div>
                     <section className={cn(panel, 'min-w-0 min-h-0 flex flex-col overflow-hidden', tab !== 'output' && 'max-[859px]:hidden')}>
-                        {job ? <TaskDetails key={job.id} job={job} busy={busy} ready={ready} run={run} visible={tab === 'output'}
+                        {job ? <TaskDetails key={job.id} job={job} busy={busy} ready={ready} run={run} visible={tab === 'output' || window.innerWidth >= 860}
                             parent={jobs.some(item => item.id === job.parent_id) ? () => view(job.parent_id!) : undefined}
                             cancel={() => setConfirm({ action: 'cancel', id: job.id })} /> :
                             <div className="m-auto max-w-sm p-5 text-center overflow-y-auto space-y-3">

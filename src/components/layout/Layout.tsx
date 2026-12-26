@@ -1,115 +1,174 @@
-import { Outlet } from 'react-router-dom';
-import { getCurrentWindow } from '@tauri-apps/api/window';
-import Navbar from '../navbar/Navbar';
-import BackgroundTaskRunner from '../common/BackgroundTaskRunner';
-import ToastContainer from '../common/ToastContainer';
-import { useViewStore } from '../../stores/useViewStore';
-import { useAccountStore } from '../../stores/useAccountStore';
-import { usePedalModeStore } from '../../stores/usePedalModeStore';
-import { PedalNoticeModal } from '../pedal/PedalNoticeModal';
-import { PedalBanner } from '../pedal/PedalBanner';
-import MiniView from './MiniView';
+import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
 import { useEffect, useRef } from 'react';
+import {
+    LayoutDashboard,
+    Users,
+    Terminal,
+    Activity,
+    ChartColumn,
+    Settings,
+    SunMoon,
+    PanelLeftClose,
+    PanelLeftOpen,
+    LogOut,
+    Menu,
+    type LucideIcon,
+} from 'lucide-react';
+import logo from '../../../src-tauri/icons/64x64.png';
+import BackgroundTaskRunner from '../common/BackgroundTaskRunner';
+import ToastContainer, { showToast } from '../common/ToastContainer';
+import { UpdateNotification } from '../UpdateNotification';
+import { useConfigStore } from '../../stores/useConfigStore';
+import { useAccountStore } from '../../stores/useAccountStore';
+import { useLayoutStore } from '../../stores/useLayoutStore';
+import { isAccountAbnormal } from '../../utils/accountStatus';
 import { isMac, isTauri } from '../../utils/env';
-import { ensureFullViewState } from '../../utils/windowManager';
-import { getAccountTier } from '../../types/account';
-import { getGroupQuotaSummaries } from '../../utils/quotaDisplay';
+import { usePedalModeStore } from '../../stores/usePedalModeStore';
+import { PedalBanner } from '../pedal/PedalBanner';
 
-function Layout() {
-    const { isMiniView } = useViewStore();
-    const { accounts, updateAccountPriority, toggleProxyStatus } = useAccountStore();
-    const { active, checkCandidates, checkAndAutoRecover } = usePedalModeStore();
-    const prevFingerprintRef = useRef<string>('');
-
-    // 蹬额度模式：账号状态变化或配额刷新时自动检测（基于配额关键指标指纹防抖防重入）
-    useEffect(() => {
-        if (!accounts || accounts.length === 0) return;
-
-        // 计算只包含账号ID、代理禁用状态以及 Gemini/Claude 配额与重置时间的特征指纹，避免由于调度优先级变更引发死循环
-        const fingerprint = accounts.map(a => {
-            const tier = getAccountTier(a);
-            const summaries = getGroupQuotaSummaries(a.quota?.quota_groups, a.quota?.models, tier);
-            const gemini = summaries.find(s => s.key === 'gemini');
-            const claude = summaries.find(s => s.key === 'claude');
-            return `${a.id}:${a.proxy_disabled ? 1 : 0}:${gemini?.weekly?.percentage ?? ''}:${gemini?.weekly?.resetTime ?? ''}:${claude?.weekly?.percentage ?? ''}:${claude?.weekly?.resetTime ?? ''}`;
-        }).join('|') + `|active:${active}`;
-
-        if (fingerprint === prevFingerprintRef.current) {
-            return;
-        }
-        prevFingerprintRef.current = fingerprint;
-
-        if (active) {
-            checkAndAutoRecover(accounts, updateAccountPriority, toggleProxyStatus);
-        } else {
-            checkCandidates(accounts);
-        }
-    }, [accounts, active, checkCandidates, checkAndAutoRecover, updateAccountPriority, toggleProxyStatus]);
-
-    // 蹬额度模式：每 60 秒定期心跳校验临期与重置倒计时
-    useEffect(() => {
-        const timer = setInterval(() => {
-            const currentAccounts = useAccountStore.getState().accounts;
-            if (!currentAccounts || currentAccounts.length === 0) return;
-            const pedal = usePedalModeStore.getState();
-            if (pedal.active) {
-                pedal.checkAndAutoRecover(currentAccounts, updateAccountPriority, toggleProxyStatus);
-            } else {
-                pedal.checkCandidates(currentAccounts);
-            }
-        }, 60000);
-        return () => clearInterval(timer);
-    }, [updateAccountPriority, toggleProxyStatus]);
-
-    // Ensure correct window state when in Full View (not Mini View)
-    // This handles the case where the app was closed in Mini View (small size, no decorations)
-    // and restarted (defaults to Full View state but keeps last window properties)
-    useEffect(() => {
-        if (!isMiniView && isTauri()) {
-            ensureFullViewState();
-        }
-    }, [isMiniView]);
-
-    if (!isTauri() && isMiniView) {
+function Sidebar({ close }: { close?: () => void }) {
+    const { t } = useTranslation();
+    const { pathname } = useLocation();
+    const navigate = useNavigate();
+    const { narrow, setNarrow } = useLayoutStore();
+    const updateTheme = useConfigStore((s) => s.updateTheme);
+    const abnormal = useAccountStore((s) => s.accounts.some((a) => isAccountAbnormal(a)));
+    function item(path: string, label: string, Icon: LucideIcon, warning = false) {
         return (
-            <>
-                <BackgroundTaskRunner />
-                <ToastContainer />
-                <PedalNoticeModal />
-                <MiniView />
-            </>
+            <button
+                className="ag-navitem"
+                aria-label={label}
+                title={label}
+                aria-current={path === pathname ? 'page' : undefined}
+                onClick={() => {
+                    close?.();
+                    navigate(path);
+                }}
+            >
+                <Icon size={16} />
+                <span className="ag-navtext">{label}</span>
+                {warning && <i className="ag-dot ag-wait" />}
+            </button>
         );
     }
-
     return (
-        <div className="h-screen flex flex-col bg-[#FAFBFC] dark:bg-base-300">
-            {/* 全局窗口拖拽区域 - 仅 macOS Overlay 标题栏预留顶部 36px 拖拽条 */}
-            {isTauri() && isMac() && (
-                <div
-                    className="fixed top-0 left-0 right-0 h-9"
-                    style={{
-                        zIndex: 9999,
-                        backgroundColor: 'rgba(0,0,0,0.001)',
-                        cursor: 'default',
-                        userSelect: 'none',
-                        WebkitUserSelect: 'none'
-                    }}
-                    data-tauri-drag-region
-                    onMouseDown={() => {
-                        getCurrentWindow().startDragging();
-                    }}
-                />
-            )}
-            <BackgroundTaskRunner />
-            <ToastContainer />
-            <PedalNoticeModal />
-            <Navbar />
-            <PedalBanner />
-            <main className="flex-1 overflow-hidden flex flex-col relative">
-                <Outlet />
-            </main>
-        </div>
+        <>
+            <div className="ag-brand">
+                <img alt="" src={logo} />
+                <span className="ag-navtext">
+                    Antigravity<span className="ag-toolword"> Tools</span>
+                </span>
+            </div>
+            <nav aria-label={t('wb.menu')}>
+                <div className="ag-navgroup">
+                    <div className="ag-groupname">{t('wb.workspace')}</div>
+                    {item('/', t('nav.dashboard'), LayoutDashboard)}
+                    {item('/accounts', t('nav.accounts'), Users, abnormal)}
+                    {isTauri() && item('/agy', t('nav.agy'), Terminal)}
+                </div>
+                <div className="ag-navgroup">
+                    <div className="ag-groupname">{t('wb.analysis')}</div>
+                    {item('/monitor', t('wb.logs'), Activity)}
+                    {item('/token-stats', t('nav.token_stats'), ChartColumn)}
+                </div>
+            </nav>
+            <div className="ag-foot">
+                {item('/settings', t('nav.settings'), Settings)}
+                <div className="ag-railtools">
+                    <button
+                        className="ag-ico"
+                        title={t('wb.theme')}
+                        onClick={() =>
+                            void updateTheme(
+                                document.documentElement.classList.contains('dark') ? 'light' : 'dark',
+                            ).catch((error) => showToast(String(error), 'error'))
+                        }
+                    >
+                        <SunMoon size={17} />
+                    </button>
+                    {!isTauri() && (
+                        <button
+                            className="ag-ico"
+                            title={t('wb.logout')}
+                            onClick={() => {
+                                sessionStorage.removeItem('abv_admin_api_key');
+                                localStorage.removeItem('abv_admin_api_key');
+                                window.location.reload();
+                            }}
+                        >
+                            <LogOut size={17} />
+                        </button>
+                    )}
+                    {!close && (
+                        <button
+                            className="ag-ico"
+                            title={t(narrow ? 'wb.open' : 'wb.rail')}
+                            onClick={() => setNarrow(!narrow)}
+                        >
+                            {narrow ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+                        </button>
+                    )}
+                </div>
+            </div>
+        </>
     );
 }
 
-export default Layout;
+export default function Layout() {
+    const { t } = useTranslation();
+    const { narrow, compact } = useLayoutStore();
+    const dialog = useRef<HTMLDialogElement>(null);
+    const active = usePedalModeStore((s) => s.active);
+    // Allow a session saved by an older version to restore its original priorities.
+    useEffect(() => {
+        if (!active) return;
+        const recover = () => {
+            const { accounts, updateAccountPriority, toggleProxyStatus } = useAccountStore.getState();
+            if (accounts.length)
+                void usePedalModeStore
+                    .getState()
+                    .checkAndAutoRecover(accounts, updateAccountPriority, toggleProxyStatus);
+        };
+        recover();
+        const timer = setInterval(recover, 60000);
+        return () => clearInterval(timer);
+    }, [active]);
+    return (
+        <div className="ag-shell" data-narrow={narrow ? 'yes' : 'no'} data-compact={compact ? 'yes' : 'no'}>
+            {isTauri() && isMac() && <div className="h-9 shrink-0" data-tauri-drag-region />}
+            <BackgroundTaskRunner />
+            <ToastContainer />
+            <div className="ag-app">
+                <aside className="ag-ui ag-sidebar">
+                    <Sidebar />
+                    <UpdateNotification />
+                </aside>
+                <dialog
+                    className="ag-ui ag-mobile-nav"
+                    ref={dialog}
+                    aria-label={t('wb.menu')}
+                    onClick={(e) => {
+                        if (e.target === e.currentTarget) dialog.current?.close();
+                    }}
+                >
+                    <Sidebar close={() => dialog.current?.close()} />
+                </dialog>
+                <main className="ag-work">
+                    <div className="ag-ui ag-mobileonly">
+                        <button
+                            className="ag-hamb"
+                            title={t('wb.menu')}
+                            onClick={() => dialog.current?.showModal()}
+                        >
+                            <Menu size={16} />
+                            Antigravity Tools
+                        </button>
+                    </div>
+                    {active && <PedalBanner />}
+                    <Outlet />
+                </main>
+            </div>
+        </div>
+    );
+}

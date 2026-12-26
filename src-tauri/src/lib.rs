@@ -494,7 +494,9 @@ fn configure_linux_graphics() {
     let compositing_already_disabled = std::env::var("WEBKIT_DISABLE_COMPOSITING_MODE").is_ok();
     if should_enable_software_compositing(compositing_already_disabled, is_remote_desktop) {
         std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        if !webkit_already_set {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
         if std::env::var("LIBGL_ALWAYS_SOFTWARE").is_err() {
             std::env::set_var("LIBGL_ALWAYS_SOFTWARE", "1");
         }
@@ -683,7 +685,6 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .plugin(tauri_plugin_process::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(
@@ -896,20 +897,9 @@ pub fn run() {
                                 .app_handle()
                                 .set_activation_policy(tauri::ActivationPolicy::Regular);
                         }
-                    } else if !focused && window.label() == "mini" {
-                        modules::tray::record_blur();
-                        if !modules::tray::is_mini_view_pinned() && modules::tray::is_mini_view_active() {
-                            modules::tray::hide_mini_window(window.app_handle());
-                        }
                     }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
-                    if window.label() == "mini" {
-                        api.prevent_close();
-                        modules::tray::hide_mini_window(window.app_handle());
-                        return;
-                    }
-
                     let tray_enabled = window
                         .app_handle()
                         .try_state::<AppRuntimeFlags>()
@@ -944,7 +934,6 @@ pub fn run() {
                             }
                         }
                     } else if window.label() == "main" {
-                        // The hidden mini window keeps the event loop alive without a tray.
                         // Request a full exit so RunEvent::Exit also stops transfers and services.
                         api.prevent_close();
                         #[cfg(target_os = "linux")]
@@ -1014,14 +1003,7 @@ pub fn run() {
             commands::set_data_dir,
             commands::migrate_data_dir,
             commands::show_main_window,
-            commands::switch_to_main_window,
-            commands::show_mini_view,
-            commands::hide_mini_view,
             commands::exit_app,
-            commands::set_mini_view_pinned,
-            commands::is_mini_view_pinned,
-            commands::set_mini_view_active,
-            commands::update_tray_for_account,
             commands::set_window_theme,
             commands::get_antigravity_path,
             commands::get_antigravity_cli_path,
@@ -1040,50 +1022,13 @@ pub fn run() {
             commands::update_last_check_time,
             commands::toggle_proxy_status,
             commands::clear_account_forbidden,
-            // Proxy service commands
-            commands::proxy::start_proxy_service,
-            commands::proxy::stop_proxy_service,
-            commands::proxy::get_proxy_status,
-            commands::proxy::get_proxy_stats,
-            commands::proxy::get_proxy_logs,
-            commands::proxy::get_proxy_logs_paginated,
+            // Traffic monitor
             commands::proxy::get_proxy_log_detail,
-            commands::proxy::get_proxy_logs_count,
-            commands::proxy::export_proxy_logs,
-            commands::proxy::export_proxy_logs_json,
             commands::proxy::get_proxy_logs_count_filtered,
             commands::proxy::get_proxy_logs_filtered,
             commands::proxy::set_proxy_monitor_enabled,
-            commands::proxy::set_proxy_capture_health_logs,
-            commands::proxy::clear_proxy_logs,
-            commands::proxy::clear_thinking_store,
-            commands::proxy::get_signature_cache_stats,
-            commands::proxy::clear_signature_cache,
-            commands::proxy::get_thinking_store_count,
-            commands::proxy::get_proxy_db_disk_size,
-            commands::proxy::test_model_connectivity,
-            commands::proxy::generate_api_key,
-            commands::proxy::reload_proxy_accounts,
-            commands::proxy::update_model_mapping,
-            commands::proxy::check_proxy_health,
             commands::proxy::get_proxy_pool_config,
-            commands::proxy::get_proxy_scheduling_config,
-            commands::proxy::update_proxy_scheduling_config,
             commands::proxy::clear_proxy_session_bindings,
-            commands::proxy::set_preferred_account,
-            commands::proxy::get_preferred_account,
-            commands::proxy::get_hub_fingerprint,
-            commands::proxy::detect_remote_hub_fingerprint,
-            commands::proxy::check_hub_update,
-            commands::proxy::get_effective_first_byte_timeouts,
-            commands::proxy::get_effective_timeout_config,
-            commands::proxy::clear_proxy_rate_limit,
-            commands::proxy::clear_all_proxy_rate_limits,
-            // Proxy Pool Binding commands
-            commands::proxy_pool::bind_account_proxy,
-            commands::proxy_pool::unbind_account_proxy,
-            commands::proxy_pool::get_account_proxy_binding,
-            commands::proxy_pool::get_all_account_bindings,
             // Autostart commands
             commands::autostart::toggle_auto_launch,
             commands::autostart::is_auto_launch_enabled,
@@ -1096,95 +1041,13 @@ pub fn run() {
             commands::update_account_project_id,
             commands::auto_fetch_account_project_id,
             // Token 统计命令
-            commands::get_token_stats_minute,
-            commands::get_token_stats_hourly,
-            commands::get_token_stats_daily,
-            commands::get_token_stats_weekly,
-            commands::get_token_stats_by_account,
-            commands::get_token_stats_summary,
-            commands::get_token_stats_by_model,
-            commands::get_token_stats_model_trend_minute,
-            commands::get_token_stats_model_trend_hourly,
             commands::get_token_stats_model_trend_daily,
-            commands::get_token_stats_account_trend_minute,
-            commands::get_token_stats_account_trend_hourly,
-            commands::get_token_stats_account_trend_daily,
-            proxy::cli_sync::get_cli_sync_status,
-            proxy::cli_sync::execute_cli_sync,
-            proxy::cli_sync::execute_cli_restore,
-            proxy::cli_sync::get_cli_config_content,
-            proxy::opencode_sync::get_opencode_sync_status,
-            proxy::opencode_sync::get_opencode_providers,
-            proxy::opencode_sync::get_canonical_families,
-            proxy::opencode_sync::execute_opencode_sync,
-            proxy::opencode_sync::execute_opencode_openai_sync,
-            proxy::opencode_sync::execute_opencode_remove_provider,
-            proxy::opencode_sync::execute_opencode_restore,
-            proxy::opencode_sync::get_opencode_config_content,
-            proxy::opencode_sync::execute_opencode_clear,
-            proxy::hermes_sync::get_hermes_sync_status,
-            proxy::hermes_sync::execute_hermes_sync,
-            proxy::hermes_sync::execute_hermes_restore,
-            proxy::hermes_sync::execute_hermes_clear,
-            proxy::hermes_sync::get_hermes_config_content,
-            proxy::openclaw_sync::get_openclaw_sync_status,
-            proxy::openclaw_sync::execute_openclaw_sync,
-            proxy::openclaw_sync::execute_openclaw_restore,
-            proxy::openclaw_sync::execute_openclaw_clear,
-            proxy::openclaw_sync::get_openclaw_config_content,
-            proxy::droid_sync::get_droid_sync_status,
-            proxy::droid_sync::execute_droid_sync,
-            proxy::droid_sync::execute_droid_restore,
-            proxy::droid_sync::get_droid_config_content,
-            // Security/IP monitoring commands
-            commands::security::get_ip_access_logs,
-            commands::security::get_ip_stats,
-            commands::security::get_ip_token_stats,
-            commands::security::clear_ip_access_logs,
-            commands::security::get_ip_blacklist,
-            commands::security::add_ip_to_blacklist,
-            commands::security::remove_ip_from_blacklist,
-            commands::security::clear_ip_blacklist,
-            commands::security::check_ip_in_blacklist,
-            commands::security::get_ip_whitelist,
-            commands::security::add_ip_to_whitelist,
-            commands::security::remove_ip_from_whitelist,
-            commands::security::clear_ip_whitelist,
-            commands::security::check_ip_in_whitelist,
-            commands::security::get_security_config,
-            commands::security::update_security_config,
-            // Cloudflared commands
-            commands::cloudflared::cloudflared_check,
-            commands::cloudflared::cloudflared_install,
-            commands::cloudflared::cloudflared_start,
-            commands::cloudflared::cloudflared_stop,
-            commands::cloudflared::cloudflared_get_status,
             // Debug console commands
             modules::log_bridge::enable_debug_console,
             modules::log_bridge::disable_debug_console,
             modules::log_bridge::is_debug_console_enabled,
             modules::log_bridge::get_debug_console_logs,
             modules::log_bridge::clear_debug_console_logs,
-            // User Token commands
-            commands::user_token::list_user_tokens,
-            commands::user_token::create_user_token,
-            commands::user_token::update_user_token,
-            commands::user_token::delete_user_token,
-            commands::user_token::renew_user_token,
-            commands::user_token::get_token_ip_bindings,
-            commands::user_token::get_user_token_summary,
-            commands::user_token::get_user_token_stats,
-            commands::user_token::get_user_tokens_ranking,
-            commands::query_transit_info,
-            // Patch commands
-            commands::patch_agy_binary,
-            commands::list_claude_installations,
-            commands::check_claude_cowork_patch,
-            commands::apply_claude_cowork_patch,
-            commands::revert_claude_cowork_patch,
-            commands::is_claude_desktop_running,
-            commands::close_claude_desktop,
-            commands::launch_claude_desktop,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

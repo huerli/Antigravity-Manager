@@ -1,7 +1,6 @@
 import { create } from 'zustand';
 import { AppConfig } from '../types/config';
 import * as configService from '../services/configService';
-import i18n from '../i18n';
 import { ConfigCoordinator } from '../services/configCoordinator';
 
 // 规范化语言编码 (兼容方言与区域代码别名)
@@ -42,23 +41,16 @@ interface ConfigState {
     // Actions
     loadConfig: () => Promise<void>;
     saveConfig: (config: AppConfig, silent?: boolean) => Promise<void>;
-    setConfigLocal: (config: AppConfig) => void;
-    syncConfigLocal: (update: (cfg: AppConfig) => AppConfig) => void;
     updateConfig: (update: (config: AppConfig) => AppConfig) => Promise<void>;
     mutateConfig: (action: () => Promise<unknown>) => Promise<void>;
     updateTheme: (theme: string) => Promise<void>;
     updateLanguage: (language: string) => Promise<void>;
-    toggleShowAllQuotas: () => void;
-    showAllQuotas: boolean;
-    toggleMenuItem: (path: string) => Promise<void>;
-    isMenuItemHidden: (path: string) => boolean;
 }
 
 export const useConfigStore = create<ConfigState>((set, get) => ({
     config: null,
     loading: false,
     error: null,
-    showAllQuotas: localStorage.getItem('antigravity_show_all_quotas') === 'true',
 
     loadConfig: async () => {
         set({ loading: true, error: null });
@@ -81,15 +73,6 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
         } finally {
             set({ loading: false });
         }
-    },
-
-    // Dedicated endpoints advance the server revision. Reload through the same queue
-    // instead of blessing a locally patched snapshot with an obsolete revision.
-    setConfigLocal: () => {
-        void get().loadConfig();
-    },
-    syncConfigLocal: () => {
-        void get().loadConfig();
     },
 
     updateConfig: async update => {
@@ -115,70 +98,13 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
     updateTheme: async (theme: string) => {
         const current = get().config;
         if (!current || current.theme === theme) return;
-
-        localStorage.setItem('app-theme-preference', theme);
-        const latest = get().config || current;
-        const newConfig = { ...latest, theme };
-        await get().saveConfig(newConfig, true);
-
-        const { isTauri } = await import('../utils/env');
-        if (isTauri()) {
-            const { emit } = await import('@tauri-apps/api/event');
-            await emit('app://theme-changed', { theme }).catch(() => {});
-        }
+        await get().updateConfig(config => ({ ...config, theme }));
     },
 
     updateLanguage: async (language: string) => {
         const current = get().config;
-        if (!current) return;
-
         const normalized = normalizeLanguageCode(language);
-        if (current.language === normalized && i18n.language === normalized) return;
-
-        // 1. 同步切换物理布局方向
-        document.documentElement.dir = normalized === 'ar' ? 'rtl' : 'ltr';
-
-        // 2. 同步立即乐观更新 store 内存态并挂载异步落盘任务
-        const latest = get().config || current;
-        const newConfig = { ...latest, language: normalized };
-        const savePromise = get().saveConfig(newConfig, true);
-
-        // 3. 切换 i18n 并等待落盘完成
-        await i18n.changeLanguage(normalized);
-        await savePromise;
-
-        const { isTauri } = await import('../utils/env');
-        if (isTauri()) {
-            const { emit } = await import('@tauri-apps/api/event');
-            await emit('app://language-changed', { language: normalized }).catch(() => {});
-        }
-    },
-
-    toggleShowAllQuotas: () => {
-        const current = get().showAllQuotas;
-        const next = !current;
-        localStorage.setItem('antigravity_show_all_quotas', String(next));
-        set({ showAllQuotas: next });
-    },
-
-    toggleMenuItem: async (path: string) => {
-        const { config } = get();
-        if (!config) return;
-
-        const hiddenItems = config.hidden_menu_items || [];
-        const isHidden = hiddenItems.includes(path);
-
-        const newHiddenItems = isHidden
-            ? hiddenItems.filter(item => item !== path)
-            : [...hiddenItems, path];
-
-        const newConfig = { ...config, hidden_menu_items: newHiddenItems };
-        await get().saveConfig(newConfig, true);
-    },
-
-    isMenuItemHidden: (path: string) => {
-        const { config } = get();
-        if (!config) return false;
-        return (config.hidden_menu_items || []).includes(path);
+        if (!current || current.language === normalized) return;
+        await get().updateConfig(config => ({ ...config, language: normalized }));
     },
 }));

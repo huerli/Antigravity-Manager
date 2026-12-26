@@ -1,3 +1,4 @@
+import { isTauri } from '../utils/env';
 import i18n from '../i18n';
 import { Account, ActiveClientsStatus, DeviceProfile, DeviceProfileVersion, QuotaData, ImportAccountEntry, BatchImportResult, ModelPriorities, ModelAccessRule } from '../types/account';
 export type { ImportAccountEntry, BatchImportResult };
@@ -58,6 +59,7 @@ export async function getCurrentAccount(): Promise<Account | null> {
 }
 
 export async function getActiveClientsStatus(): Promise<ActiveClientsStatus> {
+    if (!isTauri()) return {};
     const res = await invoke<ActiveClientsStatus>('get_active_clients_status');
     return res || {};
 }

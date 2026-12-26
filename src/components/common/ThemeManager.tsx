@@ -6,26 +6,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isLinux } from '../../utils/env';
 
 export default function ThemeManager() {
-    const { config, loadConfig } = useConfigStore();
-
-    // Load config on mount
-    useEffect(() => {
-        const init = async () => {
-            await loadConfig();
-            // Show window after a short delay to ensure React has painted (main window only)
-            setTimeout(async () => {
-                if (typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__) {
-                    const win = getCurrentWindow();
-                    if (win.label !== 'mini') {
-                        await win.show();
-                        await win.unminimize().catch(() => {});
-                        await win.setFocus().catch(() => {});
-                    }
-                }
-            }, 100);
-        };
-        init();
-    }, [loadConfig]);
+    const { config } = useConfigStore();
 
     // Apply theme when config changes
     useEffect(() => {
@@ -34,13 +15,11 @@ export default function ThemeManager() {
         const applyTheme = async (theme: string) => {
             const root = document.documentElement;
             const isDark = theme === 'dark';
-            const isMini = typeof window !== 'undefined' && (window as any).__TAURI_INTERNALS__ && getCurrentWindow().label === 'mini';
 
             // Set Tauri window background color
             // Skip on Linux due to crash with transparent windows + softbuffer
-            // Skip for mini window to preserve native Tauri transparency
             try {
-                if (!isLinux() && (window as any).__TAURI_INTERNALS__ && !isMini) {
+                if (!isLinux() && (window as any).__TAURI_INTERNALS__) {
                     const win = getCurrentWindow();
                     const bgColor = isDark ? '#1d232a' : '#FAFBFC';
                     // Don't await this, let it happen in background to avoid blocking React render
@@ -62,18 +41,7 @@ export default function ThemeManager() {
             root.setAttribute('data-theme', theme);
 
             // Set inline style for immediate visual feedback
-            if (isMini) {
-                root.style.setProperty('background-color', 'transparent', 'important');
-                root.style.setProperty('background', 'transparent', 'important');
-                if (document.body) {
-                    document.body.style.setProperty('background-color', 'transparent', 'important');
-                    document.body.style.setProperty('background', 'transparent', 'important');
-                    document.body.classList.add('mini-window');
-                }
-                root.classList.add('mini-window');
-            } else {
-                root.style.backgroundColor = isDark ? '#1d232a' : '#FAFBFC';
-            }
+            root.style.backgroundColor = isDark ? '#101217' : '#f5f7fb';
 
             // Set Tailwind dark mode class
             if (isDark) {
