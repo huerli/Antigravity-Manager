@@ -1504,7 +1504,21 @@ pub async fn toggle_proxy_status(
 }
 
 /// 预热所有可用账号
-pub async fn warm_up_all_accounts() -> Result<String, String> {
+#[tauri::command]
+pub async fn warm_up_all_accounts(
+    proxy_state: tauri::State<'_, proxy::ProxyServiceState>,
+) -> Result<modules::quota::ManualWarmup, String> {
+    // The internal warmup endpoint belongs to the local management server.
+    let port = modules::load_app_config()?.proxy.port;
+    let ready = proxy_state
+        .admin_server
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|s| !s.server_handle.is_finished() && s.axum_server.port == port);
+    if !ready {
+        return Err("Local warmup service unavailable".into());
+    }
     modules::quota::warm_up_all_accounts().await
 }
 

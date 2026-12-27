@@ -986,6 +986,7 @@ pub fn run() {
             // Quota commands
             commands::fetch_account_quota,
             commands::refresh_all_quotas,
+            commands::warm_up_all_accounts,
             // Config commands
             commands::load_config,
             commands::get_config,

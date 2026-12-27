@@ -106,6 +106,14 @@ export async function refreshAllQuotas(): Promise<RefreshStats> {
     return await invoke('refresh_all_quotas');
 }
 
+export type WarmupResult =
+    | { status: 'submitted' | 'cooldown'; count: number }
+    | { status: 'no_accounts' | 'not_needed' | 'busy' };
+
+export async function warmUpAllAccounts(): Promise<WarmupResult> {
+    return invoke('warm_up_all_accounts');
+}
+
 export async function openAccountLink(url: string): Promise<void> {
     if (isTauri()) return invoke('open_account_link', { url });
     window.open(url, '_blank', 'noopener,noreferrer');

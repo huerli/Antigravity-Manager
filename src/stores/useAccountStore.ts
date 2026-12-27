@@ -13,6 +13,7 @@ interface AccountState {
     activeClients: ActiveClientsStatus;
     switching?: { id: string; client: ClientTarget };
     loading: boolean;
+    warming: boolean;
     error: string | null;
 
     // A failed refresh records the snapshot timestamp. A newer snapshot clears the warning.
@@ -27,6 +28,7 @@ interface AccountState {
     switchAccount: (accountId: string, targetIde: ClientTarget) => Promise<void>;
     refreshQuota: (accountId: string) => Promise<void>;
     refreshAllQuotas: () => Promise<accountService.RefreshStats>;
+    warmUpAllAccounts: () => Promise<accountService.WarmupResult>;
     batchImportAccounts: (entries: accountService.ImportAccountEntry[]) => Promise<accountService.BatchImportResult>;
     toggleProxyStatus: (accountId: string, enable: boolean, reason?: string) => Promise<void>;
     updateAccountLabel: (accountId: string, label: string) => Promise<void>;
@@ -94,6 +96,7 @@ export const useAccountStore = create<AccountState>((set, get) => ({
     currentAccount: getInitialCurrentAccount(),
     activeClients: getInitialActiveClients(),
     loading: false,
+    warming: false,
     error: null,
 
     fetchAccounts: async (silent = false) => {
@@ -246,6 +249,16 @@ export const useAccountStore = create<AccountState>((set, get) => ({
         } catch (error) {
             set({ error: String(error), loading: false });
             throw error;
+        }
+    },
+
+    warmUpAllAccounts: async () => {
+        if (get().warming) return { status: 'busy' };
+        set({ warming: true });
+        try {
+            return await accountService.warmUpAllAccounts();
+        } finally {
+            set({ warming: false });
         }
     },
 

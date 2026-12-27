@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Blocks, CodeXml, Fingerprint, Laptop, Plus, RefreshCw, Tag, Terminal } from 'lucide-react';
+import {
+    Blocks,
+    CodeXml,
+    Fingerprint,
+    Flame,
+    Laptop,
+    LoaderCircle,
+    Plus,
+    RefreshCw,
+    Tag,
+    Terminal,
+} from 'lucide-react';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { describeAccount, type Row } from '../../utils/accountOverview';
 import {
@@ -18,7 +29,7 @@ import AccountTransfer from './AccountTransfer';
 import AccountDetailsDialog from './AccountDetailsDialog';
 import DeviceFingerprintDialog from './DeviceFingerprintDialog';
 
-type Selection = { action: 'add' } | { action: 'quota' | 'device' | 'label'; id: string };
+type Selection = { action: 'add' | 'warmup' } | { action: 'quota' | 'device' | 'label'; id: string };
 type Filter = 'all' | 'ok' | 'abnormal';
 type Failure = { id: string; message: string };
 
@@ -33,6 +44,7 @@ export function useWorkspace() {
         activeClients,
         currentAccount,
         switching,
+        warming,
         fetchAccounts,
         fetchActiveClients,
         fetchCurrentAccount,
@@ -54,8 +66,9 @@ export function useWorkspace() {
     const active = (client: ClientTarget) =>
         resolveActiveClientAccount(client, accounts, activeClients, currentAccount);
     const currentId = active(target)?.id;
-    const row =
-        selection && selection.action !== 'add' ? rows.find((r) => r.account.id === selection.id) : undefined;
+    const row = selection && 'id' in selection ? rows.find((r) => r.account.id === selection.id) : undefined;
+    const busy = refreshing || warming || !!switching || store.loading || !rows.length;
+    const warmupLabel = t(warming ? 'warmup.checking' : 'warmup.title');
 
     useEffect(() => {
         void fetchAccounts();
@@ -131,6 +144,28 @@ export function useWorkspace() {
     function close() {
         setSelection(undefined);
     }
+    async function warmUp() {
+        if (busy) return;
+        close();
+        try {
+            const result = await store.warmUpAllAccounts();
+            switch (result.status) {
+                case 'submitted':
+                case 'cooldown':
+                    showToast(t('warmup.' + result.status, { total: result.count }), 'info');
+                    return;
+                case 'no_accounts':
+                case 'not_needed':
+                case 'busy':
+                    showToast(t('warmup.' + result.status), 'info');
+                    return;
+                default:
+                    showToast(t('warmup.failed'), 'error');
+            }
+        } catch {
+            showToast(t('warmup.failed'), 'error');
+        }
+    }
     function showDetails(id: string) {
         setSelection({ action: 'quota', id });
     }
@@ -154,13 +189,23 @@ export function useWorkspace() {
             <div className="ag-bar ag-actions ag-wrap">
                 {!marked && <AccountTransfer disabled={!!switching} />}
                 <button
-                    disabled={refreshing || !!switching || store.loading || !rows.length}
+                    disabled={busy}
                     title={t('wb.refresh')}
                     aria-label={t('wb.refresh')}
                     onClick={refresh}
                 >
                     <RefreshCw size={15} className={refreshing ? 'ag-spin' : ''} />
                     <span className="ag-compactlabel">{t('wb.refresh')}</span>
+                </button>
+                <button
+                    disabled={busy}
+                    title={!rows.length ? t('warmup.no_accounts') : warmupLabel}
+                    aria-label={warmupLabel}
+                    aria-busy={warming}
+                    onClick={() => setSelection({ action: 'warmup' })}
+                >
+                    {warming ? <LoaderCircle size={15} className="ag-spin" /> : <Flame size={15} />}
+                    <span className="ag-compactlabel">{warmupLabel}</span>
                 </button>
                 <button
                     className="ag-main"
@@ -193,7 +238,27 @@ export function useWorkspace() {
         </div>
     );
     const dialog =
-        selection?.action === 'add' ? (
+        selection?.action === 'warmup' ? (
+            <Dialog
+                title={t('warmup.title')}
+                heading={
+                    <h2 className="ag-bar">
+                        <Flame size={18} color="var(--coral)" />
+                        {t('warmup.title')}
+                    </h2>
+                }
+                close={close}
+            >
+                <p>{t('warmup.scope')}</p>
+                <div className="ag-notice">{t('warmup.cost')}</div>
+                <div className="ag-modalactions">
+                    <button onClick={close}>{t('common.cancel')}</button>
+                    <button className="ag-main" disabled={busy} onClick={warmUp}>
+                        {t('warmup.confirm')}
+                    </button>
+                </div>
+            </Dialog>
+        ) : selection?.action === 'add' ? (
             <AddAccountDialog onClose={close} onViewQuota={showDetails} />
         ) : !row ? null : selection?.action === 'quota' || selection?.action === 'device' ? (
             <>

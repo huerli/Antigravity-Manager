@@ -170,6 +170,19 @@
         "confirmDelete": "Confirm deletion",
         "restartHint": "Switching accounts may restart {{client}}. Save your work first."
     },
+    "warmup": {
+        "title": "Manual warmup",
+        "checking": "Checking",
+        "scope": "Check all available accounts and warm up models with 100% quota. Models in cooldown or unavailable are skipped. Filters and account selections do not limit this action.",
+        "cost": "Warmup sends model requests that use a small number of tokens.",
+        "confirm": "Start warmup",
+        "submitted": "Background warmup queued for {{total}} model series.",
+        "cooldown": "All eligible models are in cooldown. Skipped {{total}}.",
+        "no_accounts": "No eligible accounts.",
+        "not_needed": "No models need warming up.",
+        "busy": "A warmup is already running.",
+        "failed": "Warmup request failed. Check your accounts and network connection, then try again."
+    },
     "wb": {
         "workspace": "Workspace",
         "analysis": "Usage",

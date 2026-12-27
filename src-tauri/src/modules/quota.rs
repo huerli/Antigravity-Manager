@@ -2185,12 +2185,26 @@ fn select_models_for_manual_warmup_detailed(
         .collect()
 }
 
-/// Smart warmup for all accounts
-pub async fn warm_up_all_accounts() -> Result<String, String> {
+#[derive(serde::Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ManualWarmup {
+    Submitted { count: usize },
+    Cooldown { count: usize },
+    NoAccounts,
+    NotNeeded,
+    Busy,
+}
+
+/// Keep the batch reserved through the background requests and the final quota refresh.
+pub async fn warm_up_all_accounts() -> Result<ManualWarmup, String> {
+    static BATCH: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = BATCH.try_acquire() else {
+        return Ok(ManualWarmup::Busy);
+    };
     let mut retry_count = 0;
 
     loop {
-        let all_accounts = crate::modules::account::list_accounts().unwrap_or_default();
+        let all_accounts = crate::modules::account::list_accounts()?;
         let now_ts = chrono::Utc::now().timestamp();
         // Filter disabled, proxy-disabled (auto/manual), banned, forbidden, and active validation-cooldown accounts
         let target_accounts: Vec<_> = all_accounts
@@ -2199,7 +2213,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             .collect();
 
         if target_accounts.is_empty() {
-            return Ok("No accounts available".to_string());
+            return Ok(ManualWarmup::NoAccounts);
         }
 
         crate::modules::logger::log_info(&format!(
@@ -2218,6 +2232,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
 
         let mut warmup_items = Vec::new();
         let mut has_near_ready_models = false;
+        let mut screened = false;
 
         // Concurrently fetch quotas (batch size 5)
         let batch_size = 5;
@@ -2275,6 +2290,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         continue;
                     }
 
+                    screened = true;
                     if fresh_quota.models.iter().any(|m| {
                         m.percentage >= NEAR_READY_THRESHOLD
                             && m.percentage < 100
@@ -2312,6 +2328,9 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             }
         }
 
+        if !screened {
+            return Err("Could not check any account quotas for warmup".to_string());
+        }
         if !warmup_items.is_empty() {
             let total_before = warmup_items.len();
 
@@ -2329,10 +2348,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                     "[Warmup] Returning to frontend: All models in cooldown, skipped {}",
                     skipped
                 ));
-                return Ok(format!(
-                    "All models are in cooldown, skipped {} items",
-                    skipped
-                ));
+                return Ok(ManualWarmup::Cooldown { count: skipped });
             }
 
             let total = warmup_items.len();
@@ -2351,6 +2367,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             ));
 
             tokio::spawn(async move {
+                let _permit = permit;
                 let mut success = 0;
 
                 type WarmupTaskItem = (
@@ -2457,7 +2474,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                 "[Warmup] Returning to frontend: Warmup task triggered for {} model series",
                 total
             ));
-            return Ok(format!("Warmup task triggered for {} model series", total));
+            return Ok(ManualWarmup::Submitted { count: total });
         }
 
         if has_near_ready_models && retry_count < MAX_RETRIES {
@@ -2470,7 +2487,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             continue;
         }
 
-        return Ok("No models need warmup".to_string());
+        return Ok(ManualWarmup::NotNeeded);
     }
 }
 

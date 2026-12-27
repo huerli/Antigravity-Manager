@@ -4290,15 +4290,40 @@ async fn admin_remove_account_forbidden_model(
     Ok(Json(removed))
 }
 
-async fn admin_warm_up_all_accounts() -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)>
-{
-    let result = crate::commands::warm_up_all_accounts().await.map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse { error: e }),
-        )
-    })?;
-    Ok(Json(result))
+#[derive(serde::Deserialize)]
+struct WarmupQuery {
+    #[serde(default)]
+    structured: bool,
+}
+
+async fn admin_warm_up_all_accounts(
+    Query(query): Query<WarmupQuery>,
+) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
+    use crate::modules::quota::ManualWarmup;
+    let result = crate::modules::quota::warm_up_all_accounts()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error: e }),
+            )
+        })?;
+    if query.structured {
+        return Ok(Json(result).into_response());
+    }
+    // Existing API clients expect a JSON string.
+    let message = match result {
+        ManualWarmup::Submitted { count } => {
+            format!("Warmup task triggered for {count} model series")
+        }
+        ManualWarmup::Cooldown { count } => {
+            format!("All models are in cooldown, skipped {count} items")
+        }
+        ManualWarmup::NoAccounts => "No accounts available".into(),
+        ManualWarmup::NotNeeded => "No models need warmup".into(),
+        ManualWarmup::Busy => "Warmup already in progress".into(),
+    };
+    Ok(Json(message).into_response())
 }
 
 async fn admin_warm_up_account(
