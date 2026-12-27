@@ -10,18 +10,31 @@ import {
 
 export const models = ['Gemini', 'Claude'] as const;
 export type Model = (typeof models)[number];
-export type QuotaWindow = '5h' | 'weekly';
+export const quotaWindows = ['5h', 'weekly'] as const;
+export type QuotaWindow = (typeof quotaWindows)[number];
 export type Period = QuotaWindow | 'weighted';
 export const pct = (n: number | null) => (n === null ? '—' : n + '%');
 
 export interface Allowance {
     percentage: number;
-    resetTime?: string;
+    resetTime?: number;
 }
 type Windows = Record<QuotaWindow, Allowance | null>;
 
-function allowance(percentage: number, resetTime?: string): Allowance {
-    return { percentage: Math.min(100, Math.max(0, Math.round(percentage))), resetTime };
+function allowance(percentage: number, raw?: string): Allowance {
+    const time = parseFlexibleDate(String(raw ?? ''))?.getTime();
+    return {
+        percentage: Math.min(100, Math.max(0, Math.round(percentage))),
+        resetTime: time && time > 0 ? time : undefined,
+    };
+}
+
+export function cycleProgress(period: QuotaWindow, resetTime: number | undefined, now: number) {
+    if (resetTime === undefined) return null;
+    if (resetTime <= now) return 100;
+    const duration = (period === 'weekly' ? 7 * 24 : 5) * 3600_000;
+    // Only the end is supplied. Keep the estimate below 100 until the actual deadline.
+    return Math.max(0, Math.min(99.9, Math.round((1 - (resetTime - now) / duration) * 1000) / 10));
 }
 
 // Keep a window's value and reset together. A missing window is not an exhausted one.
@@ -57,10 +70,10 @@ function quotas(account: Account, model: Model): Windows {
         findQuotaModel(active, thirdParty ? 'claude' : 'gemini-pro') ??
         (!thirdParty ? findQuotaModel(active, 'gemini-flash') : undefined);
     if (!fallback || !Number.isFinite(fallback.percentage)) return empty;
-    const reset = parseFlexibleDate(String(fallback.reset_time ?? ''))?.getTime();
+    const value = allowance(fallback.percentage, fallback.reset_time);
+    const reset = value.resetTime;
     const recorded = account.quota?.last_updated ? account.quota.last_updated * 1000 : Date.now();
     const weekly = getAccountTier(account) === 'free' || (reset && reset - recorded > 6 * 3600_000);
-    const value = allowance(fallback.percentage, fallback.reset_time);
     return weekly ? { '5h': null, weekly: value } : { '5h': value, weekly: null };
 }
 export function describeAccount(account: Account) {

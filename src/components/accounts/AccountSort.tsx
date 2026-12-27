@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDown, ArrowUp, ArrowUpDown, Clock3, Sparkles } from 'lucide-react';
-import { formatQuotaTime, parseFlexibleDate } from '../../utils/format';
-import type { QuotaWindow, Row } from '../../utils/accountOverview';
+import { formatQuotaTime } from '../../utils/format';
+import { models, quotaWindows, type QuotaWindow, type Row } from '../../utils/accountOverview';
 import type { ClientTarget } from '../../utils/dashboardGreeting';
 
 const fields = ['default', 'reset', '5h', 'weekly'] as const;
@@ -25,10 +25,8 @@ function initialSort(): Sort {
 
 function nextRecovery(row: Row, now: number): Recovery | undefined {
     let next: Recovery | undefined;
-    for (const period of ['5h', 'weekly'] as const) {
-        const raw = row.Gemini[period]?.resetTime;
-        if (!raw) continue;
-        const time = parseFlexibleDate(String(raw))?.getTime();
+    for (const period of quotaWindows) {
+        const time = row.Gemini[period]?.resetTime;
         if (time && time > now && (!next || time < next.time)) next = { time, period };
     }
     return next;
@@ -61,16 +59,23 @@ export function useAccountSort(
         return events;
     }, [rows, field, now]);
 
-    // One deadline for the whole grid, including the local change of calendar day.
+    // One clock for every card, independent of the selected sort. Stop when all windows expire.
     useEffect(() => {
-        if (!recoveries.size || busy) return;
-        const midnight = new Date(now);
-        midnight.setHours(24, 0, 0, 0);
-        let next = midnight.getTime();
-        for (const event of recoveries.values()) next = Math.min(next, event.time);
+        if (busy) return;
+        let next = Infinity;
+        for (const row of rows) {
+            for (const model of models) {
+                for (const period of quotaWindows) {
+                    const end = row[model][period]?.resetTime;
+                    if (end && end > now) next = Math.min(next, end);
+                }
+            }
+        }
+        if (!Number.isFinite(next)) return;
+        next = Math.min(next, now + 30_000 - (now % 30_000));
         const timer = window.setTimeout(() => setTick((n) => n + 1), Math.max(10, next - Date.now() + 10));
         return () => window.clearTimeout(timer);
-    }, [recoveries, now, busy]);
+    }, [rows, now, busy]);
 
     const ordered = useMemo(() => {
         if (field === 'default') {
