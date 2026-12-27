@@ -199,6 +199,15 @@ export const useAccountStore = create<AccountState>((set, get) => ({
             cacheClients(confirmed);
             set({ activeClients: confirmed });
             await get().fetchCurrentAccount();
+        } catch (error) {
+            // The CLI may have accepted a write before a verification or file
+            // error. Discard older probes and show the actual login on retry.
+            if (client === 'agy') {
+                bindingRevision++;
+                activeClientsInFlight = undefined;
+                await get().fetchCurrentAccount();
+            }
+            throw error;
         } finally {
             set({ switching: undefined });
         }

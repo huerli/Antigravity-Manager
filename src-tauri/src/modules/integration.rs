@@ -1616,18 +1616,7 @@ fn execute_desktop_account_switch(
     ));
 
     if target_ide == Some("agy") {
-        write_to_system_keyring(account)?;
-        let _ = write_to_file_credentials(account, true);
-        // A successful write (or a file fallback) is not proof that the CLI
-        // will read this account from the system credential store.
-        let stored = read_from_system_keyring_only()?;
-        verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
-
-        if let Ok(storage_path) = device::get_storage_path(target_ide) {
-            if let Some(ref profile) = account.device_profile {
-                let _ = device::write_profile(&storage_path, profile);
-            }
-        }
+        switch_agy_account(account)?;
 
         let is_running = process::is_process_running_by_name("agy");
         let msg = if is_running {
@@ -1949,28 +1938,183 @@ pub(crate) fn keyring_payload(account: &crate::models::Account) -> Result<String
     .map_err(|e| format!("Failed to serialize keyring JSON: {}", e))
 }
 
+/// agy 1.6.4 checks this marker on each launch. Both the keyring username and
+/// the file change together. The previous pair can still contain a valid login.
+/// Never create the marker here or verify one session against the other.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AgySession {
+    Legacy,
+    Unified,
+}
+
+impl AgySession {
+    fn detect(gemini_dir: &std::path::Path) -> Result<Self, String> {
+        match gemini_dir.join("antigravity-unified-session").try_exists() {
+            Ok(true) => Ok(Self::Unified),
+            Ok(false) => Ok(Self::Legacy),
+            Err(e) => Err(format!("Cannot determine the active agy session: {e}")),
+        }
+    }
+
+    fn username(self) -> &'static str {
+        match self {
+            Self::Legacy => "antigravity",
+            Self::Unified => "antigravity-unified",
+        }
+    }
+
+    fn cli_file(self, gemini_dir: &std::path::Path) -> std::path::PathBuf {
+        let name = match self {
+            Self::Legacy => "antigravity-oauth-token",
+            Self::Unified => "antigravity-oauth-token-unified",
+        };
+        gemini_dir.join("antigravity-cli").join(name)
+    }
+}
+
+fn agy_dir() -> Result<std::path::PathBuf, String> {
+    dirs::home_dir()
+        .map(|home| home.join(".gemini"))
+        .ok_or_else(|| "Failed to resolve agy home directory".to_string())
+}
+
+fn switch_agy_account(account: &Account) -> Result<(), String> {
+    if account.token.refresh_token.is_empty() {
+        return Err("Cannot switch agy without a refresh token.".into());
+    }
+    let dir = agy_dir()?;
+    let session = AgySession::detect(&dir)?;
+    let path = session.cli_file(&dir);
+    let payload = keyring_payload(account)?;
+    if path.try_exists().map_err(|e| e.to_string())? && !path.is_file() {
+        return Err("The agy credential path is not a file.".into());
+    }
+    // This is a CLI switch. Do not rewrite the IDE, Hub or Gemini CLI files
+    // or their device profile. A stale fallback file cannot confirm a write.
+    crate::utils::fs::write_atomic_after(&path, payload.as_bytes(), || {
+        #[cfg(target_os = "linux")]
+        let stored = {
+            let result = linux_keyring(LinuxKeyring::Agy(session, Some(&payload)));
+            invalidate_system_keychain_cache("gemini", session.username());
+            result?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let stored = {
+            write_keyring_entry(session, &payload)?;
+            read_keyring_entry(session, true)?
+        };
+        let stored =
+            stored.ok_or("No agy login found after writing to the system credential store.")?;
+        verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
+        if AgySession::detect(&dir)? != session {
+            return Err("The agy session changed during the switch. Please retry.".into());
+        }
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxKeyring<'a> {
+    DesktopStatus,
+    Agy(AgySession, Option<&'a str>),
+}
+
+/// Never request an unlock while probing status, including after a failed
+/// switch. A global secret-tool lookup can open a prompt for a locked item.
+#[cfg(target_os = "linux")]
+fn linux_keyring(
+    request: LinuxKeyring<'_>,
+) -> Result<Option<crate::modules::migration::ImportedOAuthState>, String> {
+    use futures::future::{select, Either};
+    use secret_service::{EncryptionType, SecretService};
+
+    async fn read_item(
+        item: &secret_service::Item<'_>,
+    ) -> Result<crate::modules::migration::ImportedOAuthState, Box<dyn std::error::Error>> {
+        let bytes = zeroize::Zeroizing::new(item.get_secret().await?);
+        Ok(parse_keyring_payload(std::str::from_utf8(&bytes)?)?)
+    }
+
+    const LOGIN: &str = "/org/freedesktop/secrets/collection/login";
+    let operation = async {
+        let service = SecretService::connect(EncryptionType::Dh).await?;
+        let LinuxKeyring::Agy(session, payload) = request else {
+            // Classic can use any collection. Only inspect already unlocked items.
+            let items = service
+                .search_items(HashMap::from([
+                    ("service", "gemini"),
+                    ("username", "antigravity"),
+                ]))
+                .await?;
+            return match items.unlocked.first() {
+                Some(item) => read_item(item).await.map(Some),
+                None => Ok(None),
+            };
+        };
+        // agy searches only login, even with a same-named item in the default
+        // collection (#3418). Verify the actual collection on the same connection.
+        let username = session.username();
+        let login = service.get_collection_by_path(LOGIN.try_into()?).await?;
+        login.ensure_unlocked().await?;
+        let attributes = HashMap::from([("service", "gemini"), ("username", username)]);
+        let mut items = login.search_items(attributes.clone()).await?;
+        if let Some(payload) = payload {
+            match items.as_slice() {
+                [] => {
+                    login
+                        .create_item(
+                            &format!("Password for '{username}' on 'gemini'"),
+                            attributes.clone(),
+                            payload.as_bytes(),
+                            true,
+                            "text/plain",
+                        )
+                        .await?;
+                }
+                [item] => item.set_secret(payload.as_bytes(), "text/plain").await?,
+                _ => return Err("Multiple agy logins found in the login keyring.".into()),
+            }
+            items = login.search_items(attributes).await?;
+        }
+        match items.as_slice() {
+            [] => Ok(None),
+            [item] => read_item(item).await.map(Some),
+            _ => Err("Multiple agy logins found in the login keyring.".into()),
+        }
+    };
+    async_io::block_on(async {
+        let timeout = async_io::Timer::after(Duration::from_secs(8));
+        match select(std::pin::pin!(operation), timeout).await {
+            Either::Left((result, _)) => {
+                let result: Result<_, Box<dyn std::error::Error>> = result;
+                result.map_err(|e| format!("Cannot access the system keyring: {e}"))
+            }
+            Either::Right(_) => Err("Timed out accessing the system keyring.".into()),
+        }
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) const AGY_KEYRING_ATTRIBUTES: [&str; 4] =
     ["service", "gemini", "username", "antigravity"];
 
-/// 辅助方法：向宿主操作系统的 Keychain/Credentials Manager 写入 Token
-pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Result<(), String> {
-    let payload_json = keyring_payload(account)?;
+/// Classic and IDE retain the original shared keyring entry.
+pub(crate) fn write_to_system_keyring(account: &Account) -> Result<(), String> {
+    write_keyring_entry(AgySession::Legacy, &keyring_payload(account)?)
+}
 
-    crate::modules::logger::log_info(&format!(
-        "[Desktop] Writing token to system credential store for: {}",
-        account.email
-    ));
+fn write_keyring_entry(session: AgySession, payload_json: &str) -> Result<(), String> {
+    let username = session.username();
 
     // 2. 跨平台凭据注入
     #[cfg(target_os = "macos")]
     {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
-        let encoded_payload = STANDARD.encode(&payload_json);
+        let encoded_payload = STANDARD.encode(payload_json);
         let full_keyring_value = format!("go-keyring-base64:{}", encoded_payload);
 
         // 2.1 macOS Keychain Access (via native Security.framework FFI so tokens never hit argv or 4KB stdin limits)
-        write_macos_keychain_generic_password("gemini", "antigravity", &full_keyring_value)?;
+        write_macos_keychain_generic_password("gemini", username, &full_keyring_value)?;
     }
 
     #[cfg(target_os = "windows")]
@@ -2007,16 +2151,15 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
             fn CredDeleteW(target_name: *const u16, type_: u32, flags: u32) -> i32;
         }
 
-        let target = "gemini:antigravity";
-        let user = "antigravity";
+        let target = format!("gemini:{username}");
         let secret = payload_json.as_bytes();
 
-        let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
+        let target_wide: Vec<u16> = std::ffi::OsStr::new(&target)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
 
-        let user_wide: Vec<u16> = std::ffi::OsStr::new(user)
+        let user_wide: Vec<u16> = std::ffi::OsStr::new(username)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -2053,125 +2196,114 @@ pub(crate) fn write_to_system_keyring(account: &crate::models::Account) -> Resul
 
     #[cfg(target_os = "linux")]
     {
-        // 2.3 Linux Secret Service API
-        // [FIX #3418] 在 Linux GNOME 环境下，Secret Service 往往同时存在 'login' 集合与 'default' 集合。
-        // agy CLI 读取凭据时严格从 'login' 集合检索。若未指定 --collection，secret-tool 会写入 default 集合，
-        // 导致两个集合内容分叉，agy 持续读取到 login 集合中的旧账号。
-        // 此处封装辅助函数：优先写入 login 集合，同时确保与 default 集合同步。
-        use std::io::Write;
-        use std::sync::mpsc;
-
-        let store_to_collection = |collection_opt: Option<&str>,
-                                   payload: &[u8]|
-         -> Result<(), String> {
+        // Keep the two existing desktop collections in sync (#3418). agy
+        // itself uses the explicit login collection in linux_keyring.
+        let store = |collection: Option<&str>| {
             let mut cmd = Command::new("secret-tool");
             cmd.arg("store");
-            if let Some(col) = collection_opt {
-                cmd.arg(format!("--collection={}", col));
-                cmd.arg("--label=Password for 'antigravity' on 'gemini'");
-            } else {
-                cmd.arg("--label=gemini");
+            if let Some(collection) = collection {
+                cmd.arg(format!("--collection={collection}"));
             }
-            cmd.args(AGY_KEYRING_ATTRIBUTES);
-            cmd.stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped());
-
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(e) => {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        return Err(
-                            "Linux Secret Service utility 'secret-tool' not found (未检测到 secret-tool 工具)。\n\
-                             Please install libsecret-tools to enable Keyring credential storage:\n\
-                             • Ubuntu / Debian: sudo apt install -y libsecret-tools\n\
-                             • Fedora / RHEL: sudo dnf install -y libsecret\n\
-                             • Arch Linux: sudo pacman -S libsecret"
-                                .to_string(),
-                        );
-                    }
-                    return Err(format!("Failed to spawn secret-tool: {}", e));
-                }
-            };
-
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(payload)
-                    .map_err(|e| format!("Failed to write to secret-tool stdin: {}", e))?;
-            }
-
-            let child_pid = child.id();
-            let (tx, rx) = mpsc::channel::<Result<std::process::Output, std::io::Error>>();
-            std::thread::spawn(move || {
-                let _ = tx.send(child.wait_with_output());
-            });
-
-            let output = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                Ok(result) => {
-                    result.map_err(|e| format!("Failed to wait for secret-tool: {}", e))?
-                }
-                Err(_) => {
-                    let _ = Command::new("kill")
-                        .args(["-9", &child_pid.to_string()])
-                        .output();
-                    crate::modules::logger::log_error(
-                        "[Desktop] secret-tool store blocked for >10s — D-Bus session bus unreachable.",
-                    );
-                    return Err(
-                        "Keyring write timed out (10s). The D-Bus session bus is not reachable from this process."
-                            .to_string(),
-                    );
-                }
-            };
-
+            cmd.arg(format!("--label=Password for '{username}' on 'gemini'"))
+                .args(["service", "gemini", "username", username]);
+            let output = run_secret_tool(cmd, Some(payload_json.as_bytes()))?;
             if !output.status.success() {
-                let err_msg = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("Linux secret-tool failed: {}", err_msg.trim()));
+                return Err(format!(
+                    "Linux secret-tool failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
             }
-
             Ok(())
         };
 
-        // 1. 优先尝试写入 'login' 集合（agy CLI 所需）
-        let login_res = store_to_collection(
-            Some("/org/freedesktop/secrets/collection/login"),
-            payload_json.as_bytes(),
-        );
-
-        // 2. 同时写入默认集合（保证其他依赖 default collection 的系统工具也能读取）
-        let default_res = store_to_collection(None, payload_json.as_bytes());
-
-        // 尝试优先同步写入本地文件凭据 (~/.gemini/oauth_creds.json)
-        let _ = write_to_file_credentials(account, false);
-
-        // Regardless of write outcome, clear any cached lookup so subsequent reads re-probe Secret Service.
-        invalidate_system_keychain_cache("gemini", "antigravity");
-
-        // 若两者均失败，则返回错误；若至少一个成功，则记录并继续
-        if login_res.is_err() && default_res.is_err() {
-            return Err(login_res.unwrap_err());
-        } else if let Err(e) = login_res {
+        let login = store(Some("/org/freedesktop/secrets/collection/login"));
+        let default = store(None);
+        invalidate_system_keychain_cache("gemini", username);
+        if let Err(error) = login {
+            if default.is_err() {
+                return Err(error);
+            }
             crate::modules::logger::log_warn(&format!(
-                "[Desktop] Failed to write token to 'login' collection, falling back to default collection: {}",
-                e
+                "[Desktop] Cannot write login collection, using the default collection: {error}"
             ));
-        } else {
-            crate::modules::logger::log_info(
-                "[Desktop] Successfully synced credential to Secret Service 'login' collection.",
-            );
         }
     }
-
-    crate::modules::logger::log_info(
-        "[Desktop] Successfully wrote token to system credential store.",
-    );
-
-    // 同步写入 ~/.gemini/ 目录下的文件凭据，兼容 SSH 会话、容器环境和无 Keyring/D-Bus 场景
-    if let Err(e) = write_to_file_credentials(account, false) {
-        crate::modules::logger::log_warn(&format!("[Desktop] File credential sync warning: {}", e));
-    }
-
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run_secret_tool(
+    mut cmd: Command,
+    payload: Option<&[u8]>,
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    let mut child = cmd
+        .stdin(if payload.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound =>
+                "Linux Secret Service utility 'secret-tool' not found. Please install libsecret-tools.".to_string(),
+            _ => format!("Failed to spawn secret-tool: {e}"),
+        })?;
+
+    // Drain pipes while waiting, including on denial or timeout. Keep ownership
+    // of the child so cancellation never signals a recycled PID or leaves a zombie.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    std::thread::scope(|scope| {
+        let writer = child
+            .stdin
+            .take()
+            .zip(payload)
+            .map(|(mut stdin, bytes)| scope.spawn(move || stdin.write_all(bytes)));
+        fn drain(mut pipe: impl Read) -> Result<Vec<u8>, String> {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)
+                .map_err(|e| format!("Failed to read secret-tool output: {e}"))?;
+            Ok(bytes)
+        }
+
+        let out = child.stdout.take().unwrap();
+        let err = child.stderr.take().unwrap();
+        let reader = scope.spawn(move || drain(out));
+        let errors = scope.spawn(move || drain(err));
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(match result {
+                        Err(e) => format!("Failed to wait for secret-tool: {e}"),
+                        _ => "Secret Service timed out (10s).".into(),
+                    });
+                }
+            }
+        };
+        let stdout = reader
+            .join()
+            .map_err(|_| "Failed to read secret-tool output")??;
+        let stderr = errors
+            .join()
+            .map_err(|_| "Failed to read secret-tool errors")??;
+        if let Some(writer) = writer {
+            writer
+                .join()
+                .map_err(|_| "Failed to send credentials")?
+                .map_err(|e| format!("Failed to send credentials to secret-tool: {e}"))?;
+        }
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
 }
 
 /// 辅助方法：向指定目录同步写入本地文件凭据
@@ -2180,6 +2312,10 @@ pub(crate) fn write_to_file_credentials_to_dir(
     account: &crate::models::Account,
     sync_agy_cli: bool,
 ) -> Result<(), String> {
+    if sync_agy_cli {
+        let path = AgySession::detect(gemini_dir)?.cli_file(gemini_dir);
+        return crate::utils::fs::write_atomic(path, keyring_payload(account)?.as_bytes());
+    }
     if !gemini_dir.exists() {
         if let Err(e) = std::fs::create_dir_all(gemini_dir) {
             crate::modules::logger::log_warn(&format!(
@@ -2285,44 +2421,6 @@ pub(crate) fn write_to_file_credentials_to_dir(
                 }
                 crate::modules::logger::log_info(&format!(
                     "[Desktop] Successfully synced fallback credentials to ~/.gemini/antigravity/antigravity-oauth-token for: {}",
-                    account.email
-                ));
-            }
-        }
-    }
-
-    // 2. 同步写入 Antigravity CLI (agy) 原生文件凭据: ~/.gemini/antigravity-cli/antigravity-oauth-token
-    // 兼容 SSH 会话、tmux、Docker 容器以及无 D-Bus 桌面环境
-    // [FIX #3728] 仅在切换 agy CLI 时同步写入该专属凭证，严禁经典款切号盲目覆盖破坏多端账号隔离
-    if sync_agy_cli {
-        let agy_cli_dir = gemini_dir.join("antigravity-cli");
-        if !agy_cli_dir.exists() {
-            if let Err(e) = std::fs::create_dir_all(&agy_cli_dir) {
-                crate::modules::logger::log_warn(&format!(
-                    "[Desktop] Failed to create antigravity-cli directory: {}",
-                    e
-                ));
-            }
-        }
-
-        let agy_token_path = agy_cli_dir.join("antigravity-oauth-token");
-        if let Ok(agy_json_str) = serde_json::to_string_pretty(&agy_token) {
-            if let Err(e) = std::fs::write(&agy_token_path, agy_json_str) {
-                crate::modules::logger::log_warn(&format!(
-                    "[Desktop] Failed to write antigravity-oauth-token: {}",
-                    e
-                ));
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &agy_token_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    );
-                }
-                crate::modules::logger::log_info(&format!(
-                    "[Desktop] Successfully synced file-based credentials to ~/.gemini/antigravity-cli/antigravity-oauth-token for: {}",
                     account.email
                 ));
             }
@@ -2523,6 +2621,7 @@ fn read_from_file_credentials_from_dir(
         refresh_token,
         is_gcp_tos: true,
         project_id: None,
+        id_token_email: None,
     })
 }
 
@@ -2542,6 +2641,7 @@ pub fn read_antigravity_cli_credentials() -> Vec<crate::modules::migration::Impo
 
     let cli_dir = home.join(".gemini").join("antigravity-cli");
     let candidate_files = [
+        cli_dir.join("antigravity-oauth-token-unified"),
         cli_dir.join("antigravity-oauth-token"),
         cli_dir.join("antigravity-oauth-token.antigravity.bak"),
         cli_dir.join("antigravity-oauth-token.bak"),
@@ -2572,14 +2672,40 @@ pub fn read_antigravity_cli_credentials() -> Vec<crate::modules::migration::Impo
 
 /// 辅助方法：从宿主操作系统的 Keychain/Credentials Manager 读取 Token
 pub fn read_from_system_keyring() -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    read_system_credentials(true, false)
+    read_system_credentials()
 }
 
-/// Read only the system store: stale fallback files must not confirm an agy switch.
-/// Bypasses the passive read cache so post-switch verification and explicit imports are fresh.
+/// Read only the original system entry when scanning for desktop accounts.
 pub(crate) fn read_from_system_keyring_only(
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    read_system_credentials(false, true)
+    read_keyring_entry(AgySession::Legacy, true)?
+        .ok_or_else(|| "No credential found in the system keyring".to_string())
+}
+
+/// Only the active CLI session is relevant for status and explicit syncing.
+/// Backup files and desktop credentials are import sources, never live logins.
+pub(crate) fn read_agy_credentials(
+    bypass_cache: bool,
+) -> Result<Option<crate::modules::migration::ImportedOAuthState>, String> {
+    let dir = agy_dir()?;
+    let session = AgySession::detect(&dir)?;
+    #[cfg(target_os = "linux")]
+    let result = {
+        // A CLI login from another terminal must be visible on the next focus,
+        // including after a temporary keyring lock.
+        let _ = bypass_cache;
+        linux_keyring(LinuxKeyring::Agy(session, None))
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = read_keyring_entry(session, bypass_cache);
+    if matches!(result, Ok(Some(_))) {
+        return result;
+    }
+    match fs::read_to_string(session.cli_file(&dir)) {
+        Ok(payload) => parse_keyring_payload(&payload).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => result,
+        Err(e) => Err(format!("Cannot read agy credentials: {e}")),
+    }
 }
 
 /// Passive status detection reader for system credentials:
@@ -2587,7 +2713,7 @@ pub(crate) fn read_from_system_keyring_only(
 /// falling back cleanly to passwordless local credential files when Keychain is denied or absent.
 pub(crate) fn read_from_system_keyring_passive(
 ) -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    read_system_credentials(true, false)
+    read_system_credentials()
 }
 
 fn verify_agy_credentials(expected: &str, stored: &str) -> Result<(), String> {
@@ -2600,10 +2726,23 @@ fn verify_agy_credentials(expected: &str, stored: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read_system_credentials(
-    allow_file_fallback: bool,
+fn read_system_credentials() -> Result<crate::modules::migration::ImportedOAuthState, String> {
+    #[cfg(target_os = "linux")]
+    let result = linux_keyring(LinuxKeyring::DesktopStatus);
+    #[cfg(not(target_os = "linux"))]
+    let result = read_keyring_entry(AgySession::Legacy, false);
+    match result {
+        Ok(Some(state)) => Ok(state),
+        Ok(None) => read_from_file_credentials(),
+        Err(error) => read_from_file_credentials().map_err(|_| error),
+    }
+}
+
+fn read_keyring_entry(
+    session: AgySession,
     bypass_cache: bool,
-) -> Result<crate::modules::migration::ImportedOAuthState, String> {
+) -> Result<Option<crate::modules::migration::ImportedOAuthState>, String> {
+    let username = session.username();
     #[cfg(target_os = "windows")]
     let _ = bypass_cache;
 
@@ -2611,16 +2750,10 @@ fn read_system_credentials(
     {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let secret_str =
-            match read_macos_keychain_generic_password("gemini", "antigravity", bypass_cache) {
+            match read_macos_keychain_generic_password("gemini", username, bypass_cache) {
                 KeychainLookupOutcome::Found(secret) => secret,
-                KeychainLookupOutcome::NotFound | KeychainLookupOutcome::Denied(_) => {
-                    if allow_file_fallback {
-                        if let Ok(file_state) = read_from_file_credentials() {
-                            return Ok(file_state);
-                        }
-                    }
-                    return Err("No credential found in macOS Keychain".to_string());
-                }
+                KeychainLookupOutcome::NotFound => return Ok(None),
+                KeychainLookupOutcome::Denied(reason) => return Err(reason),
             };
 
         let payload_str = if secret_str.starts_with("go-keyring-base64:") {
@@ -2633,7 +2766,7 @@ fn read_system_credentials(
             secret_str
         };
 
-        return parse_keyring_payload(&payload_str);
+        return parse_keyring_payload(&payload_str).map(Some);
     }
 
     #[cfg(target_os = "windows")]
@@ -2674,8 +2807,8 @@ fn read_system_credentials(
             fn CredFree(buffer: *mut std::ffi::c_void);
         }
 
-        let target = "gemini:antigravity";
-        let target_wide: Vec<u16> = std::ffi::OsStr::new(target)
+        let target = format!("gemini:{username}");
+        let target_wide: Vec<u16> = std::ffi::OsStr::new(&target)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -2684,12 +2817,13 @@ fn read_system_credentials(
         unsafe {
             let res = CredReadW(target_wide.as_ptr(), 1, 0, &mut cred_ptr);
             if res == 0 || cred_ptr.is_null() {
-                if allow_file_fallback {
-                    if let Ok(file_state) = read_from_file_credentials() {
-                        return Ok(file_state);
-                    }
-                }
-                return Err("No credential found in Windows Credential Manager".to_string());
+                let err = std::io::Error::last_os_error();
+                return if err.raw_os_error() == Some(1168) {
+                    // ERROR_NOT_FOUND
+                    Ok(None)
+                } else {
+                    Err(format!("Windows CredReadW failed: {err}"))
+                };
             }
 
             let cred = &*cred_ptr;
@@ -2700,64 +2834,32 @@ fn read_system_credentials(
             let payload_str = String::from_utf8_lossy(blob).to_string();
             CredFree(cred_ptr as *mut std::ffi::c_void);
 
-            return parse_keyring_payload(&payload_str);
+            return parse_keyring_payload(&payload_str).map(Some);
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let outcome = system_keychain_coordinator().read_with(
-            "gemini",
-            "antigravity",
-            bypass_cache,
-            || match Command::new("secret-tool")
-                .args(["lookup", "service", "gemini", "username", "antigravity"])
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    KeychainLookupOutcome::Found(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        let outcome =
+            system_keychain_coordinator().read_with("gemini", username, bypass_cache, || {
+                let mut cmd = Command::new("secret-tool");
+                cmd.args(["lookup", "service", "gemini", "username", username]);
+                match run_secret_tool(cmd, None) {
+                    Ok(out) if out.status.success() => KeychainLookupOutcome::Found(
+                        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                    ),
+                    Ok(out) => classify_linux_secret_tool_failure(
+                        out.status.code(),
+                        &String::from_utf8_lossy(&out.stderr),
+                    ),
+                    Err(e) => KeychainLookupOutcome::Denied(e),
                 }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    classify_linux_secret_tool_failure(out.status.code(), &stderr)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    KeychainLookupOutcome::Denied(
-                        "Linux Secret Service utility 'secret-tool' not found (未检测到 secret-tool 工具).\n\
-                         Please install libsecret-tools to enable Keyring storage:\n\
-                         • Ubuntu / Debian: sudo apt install -y libsecret-tools\n\
-                         • Fedora / RHEL: sudo dnf install -y libsecret\n\
-                         • Arch Linux: sudo pacman -S libsecret"
-                            .to_string(),
-                    )
-                }
-                Err(e) => KeychainLookupOutcome::Denied(format!(
-                    "Failed to execute secret-tool: {}",
-                    e
-                )),
-            },
-        );
+            });
 
         match outcome {
-            KeychainLookupOutcome::Found(payload_str) => {
-                return parse_keyring_payload(&payload_str)
-            }
-            KeychainLookupOutcome::NotFound => {
-                if allow_file_fallback {
-                    if let Ok(file_state) = read_from_file_credentials() {
-                        return Ok(file_state);
-                    }
-                }
-                return Err("No credential found in Linux secret-tool".to_string());
-            }
-            KeychainLookupOutcome::Denied(reason) => {
-                if allow_file_fallback {
-                    if let Ok(file_state) = read_from_file_credentials() {
-                        return Ok(file_state);
-                    }
-                }
-                return Err(reason);
-            }
+            KeychainLookupOutcome::Found(payload) => parse_keyring_payload(&payload).map(Some),
+            KeychainLookupOutcome::NotFound => Ok(None),
+            KeychainLookupOutcome::Denied(reason) => Err(reason),
         }
     }
 
@@ -2791,6 +2893,12 @@ fn parse_keyring_payload(
         refresh_token,
         is_gcp_tos: true,
         project_id,
+        id_token_email: json
+            .get("id_token_email")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|email| email.contains('@'))
+            .map(str::to_owned),
     })
 }
 
@@ -3158,17 +3266,10 @@ impl SystemIntegration for CliIntegration {
         target_ide: Option<&str>,
     ) -> Result<(), String> {
         if target_ide == Some("agy") {
-            write_to_system_keyring(account)?;
-            let _ = write_to_file_credentials(account, true);
-            let stored = read_from_system_keyring_only()?;
-            verify_agy_credentials(&account.token.refresh_token, &stored.refresh_token)?;
-
-            if let Ok(storage_path) = device::get_storage_path(target_ide) {
-                if let Some(ref profile) = account.device_profile {
-                    let _ = device::write_profile(&storage_path, profile);
-                }
-            }
-            return Ok(());
+            let account = account.clone();
+            return tokio::task::spawn_blocking(move || switch_agy_account(&account))
+                .await
+                .map_err(|e| format!("CLI credential update failed: {e}"))?;
         }
 
         if is_acp_target(target_ide) {

@@ -4581,10 +4581,6 @@ pub(crate) fn read_active_clients_status(
         acp_email: None,
     };
 
-    if probe_local {
-        probe_active_clients(&index, &mut status);
-    }
-
     // Fallback if index has current_account_id and current_target_ide
     if status.classic_account_id.is_none()
         && status.ide_account_id.is_none()
@@ -4601,6 +4597,12 @@ pub(crate) fn read_active_clients_status(
                 _ => status.classic_account_id = Some(curr_id.clone()),
             }
         }
+    }
+
+    // Apply live observations last. An explicit sign-out or unmanaged CLI
+    // login must not be overwritten by the legacy current_account_id.
+    if probe_local {
+        probe_active_clients(&index, &mut status);
     }
 
     Ok(status)
@@ -4674,12 +4676,6 @@ fn probe_active_clients(index: &AccountIndex, status: &mut crate::models::Active
         }
     }
 
-    // 2. 读取底层凭据
-    // CLI 专属独立文件凭据 (~/.gemini/antigravity-cli/antigravity-oauth-token)
-    let cli_file_acc = crate::modules::integration::read_antigravity_cli_credentials()
-        .first()
-        .and_then(|st| find_by_rt(&st.refresh_token));
-
     // Match apply_account_credentials: if the version is unknown, an existing
     // classic database selects SQLite. IDE writes the shared keyring separately.
     let classic_db = crate::modules::db::get_db_path(Some("classic"))
@@ -4693,10 +4689,8 @@ fn probe_active_clients(index: &AccountIndex, status: &mut crate::models::Active
             })
             .unwrap_or(classic_db.is_none());
 
-    // 系统钥匙串（Keyring / Secret Service）：Antigravity 2.0+ 原生经典款与 CLI 共享的核心凭据
-    // 被动状态探测使用单飞 + 短 TTL 缓存 + 拒绝冷却 + 本地文件回退，避免 macOS 并发/循环弹出钥匙串授权框；
-    // 若经典款为旧版 SQLite 且 CLI 文件凭据已命中，则无需触碰系统钥匙串。
-    let keyring_acc = if is_classic_v2 || cli_file_acc.is_none() {
+    // The original desktop keyring can also be used by legacy agy versions.
+    let keyring_acc = if is_classic_v2 {
         crate::modules::integration::read_from_system_keyring_passive()
             .ok()
             .and_then(|st| find_by_rt(&st.refresh_token))
@@ -4731,35 +4725,33 @@ fn probe_active_clients(index: &AccountIndex, status: &mut crate::models::Active
             .and_then(find_email_by_id);
     }
 
-    // 4. 确定 CLI (agy) 当前账号
-    if let Some((ref c_id, ref c_email)) = cli_file_acc {
-        if index.current_target_ide.as_deref() == Some("agy")
-            || index.current_agy_account_id.as_deref() == Some(c_id)
-        {
-            status.agy_account_id = Some(c_id.clone());
-            status.agy_email = Some(c_email.clone());
+    // Probe the same login that a fresh agy invocation will use. Only an
+    // actual lookup error (e.g. a locked store) may retain the cached binding.
+    match crate::modules::integration::read_agy_credentials(false) {
+        Ok(login) => {
+            let active = login.and_then(|state| {
+                if state.refresh_token.trim().is_empty() {
+                    return None;
+                }
+                // A separate agy sign-in can issue another grant for the same
+                // user. Only status detection may use an unambiguous email hint.
+                find_by_rt(&state.refresh_token).or_else(|| {
+                    let email = state.id_token_email.as_deref()?;
+                    let mut matches = index
+                        .accounts
+                        .iter()
+                        .filter(|item| item.email.eq_ignore_ascii_case(email));
+                    let item = matches.next()?;
+                    matches
+                        .next()
+                        .is_none()
+                        .then(|| (item.id.clone(), item.email.clone()))
+                })
+            });
+            (status.agy_account_id, status.agy_email) = active.unzip();
         }
-    }
-    if status.agy_email.is_none() {
-        if let Some((ref k_id, ref k_email)) = keyring_acc {
-            if index.current_target_ide.as_deref() == Some("agy")
-                || index.current_agy_account_id.as_deref() == Some(k_id)
-            {
-                status.agy_account_id = Some(k_id.clone());
-                status.agy_email = Some(k_email.clone());
-            }
-        }
-    }
-    if status.agy_account_id.is_none() {
-        if let Some(ref id) = index.current_agy_account_id {
-            status.agy_account_id = Some(id.clone());
-            status.agy_email = find_email_by_id(id);
-        }
-    } else if status.agy_email.is_none() {
-        if let Some(ref id) = status.agy_account_id {
-            if let Some(email) = find_email_by_id(id) {
-                status.agy_email = Some(email);
-            }
+        Err(_) => {
+            status.agy_email = status.agy_account_id.as_deref().and_then(find_email_by_id);
         }
     }
 

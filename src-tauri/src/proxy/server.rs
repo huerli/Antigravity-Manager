@@ -4712,15 +4712,7 @@ async fn admin_sync_account_from_db(
     let is_acp = crate::modules::integration::is_acp_target(current_target);
 
     // 逻辑参考自 sync_account_from_db command
-    let credential = if is_agy {
-        crate::modules::integration::read_from_system_keyring_only()
-            .map(|state| state.refresh_token)
-    } else if is_acp {
-        crate::modules::integration::read_acp_credentials().map(|state| state.refresh_token)
-    } else {
-        migration::get_refresh_token_from_db(current_target)
-    };
-    let db_refresh_token = match credential {
+    let db_refresh_token = match migration::get_refresh_token_from_db(current_target) {
         Ok(token) => token,
         Err(_e) => {
             return Ok(Json(None));

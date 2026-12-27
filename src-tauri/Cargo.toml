@@ -88,6 +88,8 @@ time = { version = "0.3", features = ["formatting", "parsing"] }
 
 [target.'cfg(all(target_os = "linux", not(target_os = "android")))'.dependencies]
 gtk = "0.18"
+async-io = "2"
+secret-service = { version = "~5.1", features = ["rt-async-io-crypto-rust"] }
 tempfile = "3.10"
 zeroize = "1.8"
 

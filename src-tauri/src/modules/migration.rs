@@ -11,6 +11,9 @@ pub struct ImportedOAuthState {
     pub refresh_token: String,
     pub is_gcp_tos: bool,
     pub project_id: Option<String>,
+    /// Local identity hint for displaying an independently authorized agy login.
+    /// Never use it to verify a credential write or authorize a sync.
+    pub id_token_email: Option<String>,
 }
 
 /// Scan and import V1 data
@@ -318,8 +321,16 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
         }
     }
 
-    // 2. Antigravity CLI (agy) 原生凭据与备份
-    for oauth_state in integration::read_antigravity_cli_credentials() {
+    // A unified CLI login may exist solely in the system store.
+    let active_cli = if target_ide != Some("ide") {
+        integration::read_agy_credentials(true).ok().flatten()
+    } else {
+        None
+    };
+    for oauth_state in active_cli
+        .into_iter()
+        .chain(integration::read_antigravity_cli_credentials())
+    {
         let refresh_token = oauth_state.refresh_token.clone();
         if !refresh_token.is_empty() && seen_refresh_tokens.insert(refresh_token.clone()) {
             crate::modules::logger::log_info(
@@ -529,6 +540,7 @@ pub fn extract_oauth_state_from_file(db_path: &PathBuf) -> Result<ImportedOAuthS
             refresh_token,
             is_gcp_tos,
             project_id,
+            id_token_email: None,
         });
     }
 
@@ -566,6 +578,7 @@ pub fn extract_oauth_state_from_file(db_path: &PathBuf) -> Result<ImportedOAuthS
         refresh_token,
         is_gcp_tos: true,
         project_id: extract_enterprise_project_id_from_conn(&conn)?,
+        id_token_email: None,
     })
 }
 
@@ -573,6 +586,11 @@ pub fn extract_oauth_state_from_file(db_path: &PathBuf) -> Result<ImportedOAuthS
 pub fn get_refresh_token_from_db(target_ide: Option<&str>) -> Result<String, String> {
     use crate::modules::integration;
 
+    if target_ide == Some("agy") {
+        return integration::read_agy_credentials(true)?
+            .map(|state| state.refresh_token)
+            .ok_or_else(|| "No active agy login found".to_string());
+    }
     if integration::is_acp_target(target_ide) {
         return integration::read_acp_credentials().map(|state| state.refresh_token);
     }

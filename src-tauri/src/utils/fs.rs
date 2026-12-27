@@ -87,6 +87,7 @@ fn write_atomic_inner(
     target: &Path,
     content: &[u8],
     #[cfg_attr(not(unix), allow(unused_variables))] unix_mode: Option<u32>,
+    before_replace: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let parent_dir = target
         .parent()
@@ -137,7 +138,7 @@ fn write_atomic_inner(
     // Explicitly drop file handle before rename to release Windows lock
     drop(file);
 
-    if let Err(e) = write_res {
+    if let Err(e) = write_res.and_then(|_| before_replace()) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(e);
     }
@@ -158,7 +159,17 @@ fn write_atomic_inner(
 /// 3. Replace target file via atomic rename (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` on Windows, `fs::rename` on POSIX).
 /// 4. If any step fails, remove the temporary file.
 pub fn write_atomic<P: AsRef<Path>>(target_path: P, content: &[u8]) -> Result<(), String> {
-    write_atomic_inner(target_path.as_ref(), content, Some(0o600))
+    write_atomic_inner(target_path.as_ref(), content, Some(0o600), || Ok(()))
+}
+
+/// Stage and flush a private file first. Publish it only if the related
+/// operation succeeds, otherwise remove the staged file and keep the original.
+pub(crate) fn write_atomic_after(
+    target: &Path,
+    content: &[u8],
+    before_replace: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    write_atomic_inner(target, content, Some(0o600), before_replace)
 }
 
 /// Atomically write bytes to `target_path`, enforcing `unix_mode` (e.g. `0o600` or `0o700`) on Unix
@@ -168,7 +179,7 @@ pub fn write_atomic_restricted<P: AsRef<Path>>(
     content: &[u8],
     unix_mode: u32,
 ) -> Result<(), String> {
-    write_atomic_inner(target_path.as_ref(), content, Some(unix_mode))
+    write_atomic_inner(target_path.as_ref(), content, Some(unix_mode), || Ok(()))
 }
 
 #[cfg(test)]
