@@ -6,7 +6,7 @@ import { recommend, type Row } from '../../utils/accountOverview';
 import { Dialog, Segments } from '../layout/Workbench';
 import { showToast } from '../common/ToastContainer';
 import { AccountCard } from './AccountCard';
-import { AccountSort, useAccountSort } from './AccountSort';
+import { AccountSort, useAccountSort, useSortMotion } from './AccountSort';
 import { ExportAccounts } from './AccountTransfer';
 import type { useWorkspace } from './AccountWorkspace';
 
@@ -115,6 +115,7 @@ export default function AccountGrid({ workspace }: { workspace: Workspace }) {
     } = workspace;
     const batch = marked !== null;
     const order = useAccountSort(rows, target, currentId, !!switching || loading);
+    const captureSort = useSortMotion(panel, order.sort);
     const best = useMemo(
         () => recommend(pool.filter((row) => row.account.id !== currentId)),
         [pool, currentId],
@@ -174,8 +175,9 @@ export default function AccountGrid({ workspace }: { workspace: Workspace }) {
                         sort={order.sort}
                         disabled={!!switching}
                         onChange={(key) => {
-                            order.choose(key);
                             showFirst();
+                            captureSort(key);
+                            order.choose(key);
                         }}
                     />
                     <div className="ag-bar ag-account-filters">
@@ -239,7 +241,9 @@ export default function AccountGrid({ workspace }: { workspace: Workspace }) {
                             workspace={workspace}
                             order={order}
                             suggestion={
-                                row === best.Gemini ? 'Gemini' : row === best.Claude ? 'Claude' : undefined
+                                row === best.Gemini && order.sort.field !== 'priority'
+                                    ? 'Gemini'
+                                    : row === best.Claude ? 'Claude' : undefined
                             }
                         />
                     ))}

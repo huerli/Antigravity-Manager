@@ -503,15 +503,47 @@
 .ag-shell .ag-sort-label svg {
     color: var(--blue);
 }
+.ag-shell .ag-sort .ag-seg {
+    isolation: isolate;
+    width: max-content;
+}
 .ag-shell .ag-sort .ag-seg button {
+    position: relative;
+    flex: none;
     padding-inline: 8px;
     gap: 4px;
+    font-weight: 500;
 }
 .ag-shell .ag-sort .ag-seg button svg {
     opacity: 0.6;
 }
-.ag-shell .ag-sort .ag-seg button[aria-pressed='true']:not([data-sort='default']) {
-    color: var(--seltext);
+.ag-shell .ag-sort .ag-seg button[aria-pressed='true'] {
+    color: white;
+    background: transparent;
+    box-shadow: none;
+}
+.ag-shell .ag-sort-marker {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--action);
+    transform-origin: left center;
+    pointer-events: none;
+}
+.ag-shell .ag-sort-arrow[data-direction='desc'] {
+    transform: rotate(180deg);
+}
+@media (prefers-reduced-motion: no-preference) {
+    .ag-shell .ag-sort-arrow {
+        transition: transform 180ms ease;
+    }
+}
+.ag-shell .ag-sort-compact .ag-sort-flip[hidden] {
+    display: none;
+}
+.ag-shell .ag-sort-compact select:has(+ [hidden]) {
+    border-radius: 8px;
 }
 .ag-shell .ag-sort .ag-seg button[aria-pressed='true'] svg {
     opacity: 1;
@@ -561,6 +593,34 @@
     flex: 1;
     min-width: 0;
 }
+.ag-shell .ag-card-top .ag-priority {
+    display: grid;
+    flex: none;
+    gap: 1px;
+    color: var(--mut);
+    font-size: 11px;
+    line-height: 17px;
+    white-space: nowrap;
+}
+.ag-shell .ag-priority > span {
+    display: flex;
+    gap: 6px;
+    justify-content: space-between;
+}
+.ag-shell .ag-priority time {
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 600;
+}
+.ag-shell .ag-priority > span:first-child time {
+    color: var(--blue);
+}
+.ag-shell .ag-card-top .ag-priority.ag-red {
+    color: var(--bad);
+}
+.ag-shell .ag-inspecting .ag-priority {
+    visibility: hidden;
+}
 .ag-shell .ag-card-top .ag-usertext {
     min-width: 0;
 }
@@ -598,7 +658,7 @@
 .ag-shell .ag-choice-body .ag-period.is-sorted:not(.is-missing) .ag-twin-label small {
     font-weight: 650;
 }
-@container (max-width:1000px) {
+@container (max-width:1050px) {
     .ag-shell .ag-all-tools {
         grid-template-columns: auto auto minmax(310px, 1fr);
         gap: 10px;
@@ -637,7 +697,7 @@
         scroll-margin-top: 158px;
     }
 }
-@container (min-width:600px) and (max-width:755px) {
+@container (min-width:680px) and (max-width:755px) {
     .ag-shell .ag-all-tools .ag-sort {
         display: flex;
         justify-self: end;

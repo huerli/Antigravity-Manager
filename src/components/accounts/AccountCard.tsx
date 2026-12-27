@@ -12,7 +12,7 @@ import {
 } from '../../utils/accountOverview';
 import { extractAccountDisplayName } from '../../utils/dashboardGreeting';
 import { isValidationBlockActive } from '../../utils/accountStatus';
-import { RecoveryStamp, type useAccountSort } from './AccountSort';
+import { PriorityStamp, RecoveryStamp, type useAccountSort } from './AccountSort';
 import type { useWorkspace } from './AccountWorkspace';
 
 export function ModelIcon({ model }: { model: Model }) {
@@ -92,6 +92,7 @@ type CardProps = {
 export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
     const { t } = useTranslation();
     const { account, tier, abnormal } = row;
+    const priority = order.priorities.get(row);
     const { id, email, custom_label } = account;
     const { switching, failure, currentId, client, marked, selectCard, showDetails } = workspace;
     const name = extractAccountDisplayName(account) || email;
@@ -178,7 +179,7 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
             {t('wb.suggest', { model: suggestion })}
         </span>
     ) : (
-        <span className="ag-mut">{t('wb.ok')}</span>
+        <span className="ag-mut">{priority?.group ? t('grid.deprioritized') : t('wb.ok')}</span>
     );
     return (
         <div className={classes}>
@@ -216,6 +217,7 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                     {order.sort.field === 'reset' && (
                         <RecoveryStamp next={order.recoveries.get(id)} now={order.now} />
                     )}
+                    {priority && <PriorityStamp priority={priority} now={order.now} />}
                     {inspecting && (selected.pinned || current) && (
                         <span className="ag-cycle-badge">
                             {selected.pinned ? <Pin size={12} /> : <Check size={12} />}
