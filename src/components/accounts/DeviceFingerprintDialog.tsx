@@ -1,333 +1,576 @@
-import { createPortal } from 'react-dom';
-import { useEffect, useState } from 'react';
-import { Wand2, RotateCcw, FolderOpen, Trash2, X } from 'lucide-react';
-import { Account, DeviceProfile, DeviceProfileVersion } from '../../types/account';
-import * as accountService from '../../services/accountService';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { isTauri } from '../../utils/env';
+import {
+    Check,
+    CircleAlert,
+    CircleCheck,
+    CircleDashed,
+    Copy,
+    EqualNot,
+    Eye,
+    EyeOff,
+    FileClock,
+    Fingerprint,
+    FolderOpen,
+    History,
+    Info,
+    LoaderCircle,
+    RefreshCw,
+    RotateCcw,
+    Trash2,
+    WandSparkles,
+} from 'lucide-react';
+import type { Account, DeviceProfile, DeviceProfileVersion } from '../../types/account';
+import {
+    bindDeviceProfileWithProfile,
+    deleteDeviceVersion,
+    getDeviceProfiles,
+    openDeviceFolder,
+    previewGenerateProfile,
+    restoreDeviceVersion,
+    type DeviceProfilesResponse,
+} from '../../services/accountService';
+import { useAccountStore } from '../../stores/useAccountStore';
+import { copyToClipboard } from '../../utils/clipboard';
+import { Dialog } from '../layout/Workbench';
+import './deviceFingerprint.css';
 
-interface DeviceFingerprintDialogProps {
-    account: Account | null;
-    onClose: () => void;
+const fields = {
+    machine_id: 'machineId',
+    mac_machine_id: 'macMachineId',
+    dev_device_id: 'devDeviceId',
+    sqm_id: 'sqmId',
+};
+const keys = Object.keys(fields) as (keyof DeviceProfile)[];
+const prefix = 'accounts.device_fingerprint_dialog';
+type Preview =
+    | { kind: 'new' | 'baseline'; profile: DeviceProfile }
+    | { kind: 'version'; profile: DeviceProfile; version: DeviceProfileVersion };
+type Action = 'folder' | 'create' | 'save' | 'remove';
+type Tab = 'current' | 'history';
+
+function shorten(value?: string) {
+    if (!value || value.length <= 13) return value;
+    const id = value.replace(/^auth0\|user_|^\{|\}$/g, '');
+    return id.length > 12 ? id.slice(0, 6) + '…' + id.slice(-5) : id;
 }
 
-export default function DeviceFingerprintDialog({ account, onClose }: DeviceFingerprintDialogProps) {
+function Comparison({
+    left,
+    right,
+    preview,
+    full,
+}: {
+    left?: DeviceProfile | null;
+    right?: DeviceProfile | null;
+    preview: boolean;
+    full: boolean;
+}) {
     const { t } = useTranslation();
-    const [deviceProfiles, setDeviceProfiles] = useState<{ current_storage?: DeviceProfile; history?: DeviceProfileVersion[]; baseline?: DeviceProfile } | null>(null);
-    const [loadingDevice, setLoadingDevice] = useState(false);
-    const [actionLoading, setActionLoading] = useState<string | null>(null);
-    const [actionMessage, setActionMessage] = useState<string | null>(null);
-    const [confirmProfile, setConfirmProfile] = useState<DeviceProfile | null>(null);
-    const [confirmType, setConfirmType] = useState<'generate' | 'restoreOriginal' | null>(null);
-
-    const fetchDevice = async (target?: Account | null) => {
-        if (!target) {
-            setDeviceProfiles(null);
-            return;
-        }
-        setLoadingDevice(true);
-        try {
-            const res = await accountService.getDeviceProfiles(target.id);
-            setDeviceProfiles(res);
-        } catch (e: any) {
-            const errorMsg = typeof e === 'string' ? e : e.message || '';
-            const translated = errorMsg === 'storage_json_not_found'
-                ? t('accounts.device_fingerprint_dialog.storage_json_not_found')
-                : (typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.failed_to_load_device_info'));
-            setActionMessage(translated);
-        } finally {
-            setLoadingDevice(false);
-        }
-    };
-
+    const [feedback, setFeedback] = useState<{ key: string; ok: boolean }>();
+    const sequence = useRef(0);
     useEffect(() => {
-        fetchDevice(account);
-    }, [account]);
-
-    const handleGeneratePreview = async () => {
-        setActionLoading('preview');
-        try {
-            const profile = await accountService.previewGenerateProfile();
-            setConfirmProfile(profile);
-            setConfirmType('generate');
-        } catch (e: any) {
-            setActionMessage(typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.generation_failed'));
-        } finally {
-            setActionLoading(null);
-        }
-    };
-
-    const handleConfirmGenerate = async () => {
-        if (!account || !confirmProfile) return;
-        setActionLoading('generate');
-        try {
-            await accountService.bindDeviceProfileWithProfile(account.id, confirmProfile);
-            setActionMessage(t('accounts.device_fingerprint_dialog.generated_and_bound'));
-            setConfirmProfile(null);
-            setConfirmType(null);
-            await fetchDevice(account); // Refresh history
-        } catch (e: any) {
-            setActionMessage(typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.binding_failed'));
-        } finally {
-            setActionLoading(null);
-        }
-    };
-
-    const handleRestoreOriginalConfirm = () => {
-        if (!deviceProfiles?.baseline) {
-            setActionMessage(t('accounts.device_fingerprint_dialog.original_fingerprint_not_found'));
-            return;
-        }
-        setConfirmProfile(deviceProfiles.baseline);
-        setConfirmType('restoreOriginal');
-    };
-
-    const handleRestoreOriginal = async () => {
-        if (!account) return;
-        setActionLoading('restore');
-        try {
-            const msg = await accountService.restoreOriginalDevice();
-            setActionMessage(msg || t('accounts.device_fingerprint_dialog.restored'));
-            setConfirmProfile(null);
-            setConfirmType(null);
-            await fetchDevice(account);
-        } catch (e: any) {
-            setActionMessage(typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.restoration_failed'));
-        } finally {
-            setActionLoading(null);
-        }
-    };
-
-    const handleRestoreVersion = async (versionId: string) => {
-        if (!account) return;
-        setActionLoading(`restore-${versionId}`);
-        try {
-            await accountService.restoreDeviceVersion(account.id, versionId);
-            setActionMessage(t('accounts.device_fingerprint_dialog.restored'));
-            await fetchDevice(account);
-        } catch (e: any) {
-            setActionMessage(typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.restoration_failed'));
-        } finally {
-            setActionLoading(null);
-        }
-    };
-
-    const handleDeleteVersion = async (versionId: string, isCurrent?: boolean) => {
-        if (!account || isCurrent) return;
-        setActionLoading(`delete-${versionId}`);
-        try {
-            await accountService.deleteDeviceVersion(account.id, versionId);
-            setActionMessage(t('accounts.device_fingerprint_dialog.deleted'));
-            await fetchDevice(account);
-        } catch (e: any) {
-            setActionMessage(typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.deletion_failed'));
-        } finally {
-            setActionLoading(null);
-        }
-    };
-
-    const handleOpenFolder = async () => {
-        setActionLoading('open-folder');
-        try {
-            await accountService.openDeviceFolder();
-            setActionMessage(t('accounts.device_fingerprint_dialog.directory_opened'));
-        } catch (e: any) {
-            setActionMessage(typeof e === 'string' ? e : t('accounts.device_fingerprint_dialog.directory_open_failed'));
-        } finally {
-            setActionLoading(null);
-        }
-    };
-
-    const renderProfile = (profile?: DeviceProfile) => {
-        if (!profile) return <span className="text-xs text-gray-400">{t('common.empty') || '空'}</span>;
+        if (!feedback) return;
+        const timer = window.setTimeout(() => setFeedback(undefined), 1500);
+        return () => window.clearTimeout(timer);
+    }, [feedback]);
+    const from = t(prefix + (preview ? '.bound' : '.local'));
+    const to = t(prefix + (preview ? '.preview' : '.binding'));
+    function cell(label: string, name: string, value?: string, other?: string) {
+        if (!value) return <span className="ag-dim">—</span>;
+        const key = label + name;
+        const result = feedback?.key === key ? feedback : undefined;
+        const compact = shorten(value);
+        // Distinct values can have identical prefixes and suffixes.
+        const ambiguous = value !== other && compact === shorten(other);
         return (
-            <div className="grid grid-cols-1 gap-2 text-xs font-mono text-gray-600 dark:text-gray-300">
-                <div><span className="font-semibold">machineId:</span> {profile.machine_id}</div>
-                <div><span className="font-semibold">macMachineId:</span> {profile.mac_machine_id}</div>
-                <div><span className="font-semibold">devDeviceId:</span> {profile.dev_device_id}</div>
-                <div><span className="font-semibold">sqmId:</span> {profile.sqm_id}</div>
-            </div>
+            <button
+                type="button"
+                className="ag-flat ag-fp-copy"
+                data-fp="copy"
+                title={value}
+                aria-label={t('common.copy') + ' · ' + label + ' ' + name}
+                onClick={async () => {
+                    const request = ++sequence.current;
+                    const ok = await copyToClipboard(value);
+                    if (sequence.current === request) setFeedback({ key, ok });
+                }}
+            >
+                <code>{full || ambiguous ? value : compact}</code>
+                {result ? (
+                    result.ok ? (
+                        <Check size={14} className="ag-fp-ok" />
+                    ) : (
+                        <CircleAlert size={14} className="ag-fp-error" />
+                    )
+                ) : (
+                    <Copy size={13} />
+                )}
+            </button>
         );
-    };
-
-    if (!account) return null;
-
-    return createPortal(
-        <div className="modal modal-open z-[120]">
-            <div data-tauri-drag-region className="fixed top-0 left-0 right-0 h-8 z-[130]" />
-            <div className="modal-box relative max-w-3xl bg-white dark:bg-base-100 shadow-2xl rounded-2xl p-0 overflow-hidden">
-                <div className="px-6 py-5 border-b border-gray-100 dark:border-base-200 bg-gray-50/50 dark:bg-base-200/50 flex justify-between items-center">
-                    <div className="flex items-center gap-3">
-                        <h3 className="font-bold text-lg text-gray-900 dark:text-base-content">{t('accounts.device_fingerprint_dialog.title')}</h3>
-                        <div className="px-2.5 py-0.5 rounded-full bg-gray-100 dark:bg-base-200 border border-gray-200 dark:border-base-300 text-xs font-mono text-gray-500 dark:text-gray-400">
-                            {account.email}
-                        </div>
-                    </div>
-                    <button
-                        onClick={onClose}
-                        className="btn btn-sm btn-circle btn-ghost text-gray-400 hover:bg-gray-100 dark:hover:bg-base-200 hover:text-gray-600 dark:hover:text-base-content transition-colors"
-                    >
-                        <X size={18} />
-                    </button>
+    }
+    return (
+        <>
+            <div className="ag-fp-table" role="table" aria-label={t(prefix + '.title')}>
+                <div className="ag-fp-row ag-fp-cols" role="row">
+                    <span role="columnheader">{t(prefix + '.field')}</span>
+                    <span role="columnheader">{from}</span>
+                    <span role="columnheader">{to}</span>
                 </div>
-
-                <div className="p-6 space-y-3 max-h-[70vh] overflow-y-auto">
-                    <div className="flex items-center justify-between mb-2">
-                        <div className="text-sm font-semibold text-gray-800 dark:text-gray-200">{t('accounts.device_fingerprint_dialog.operations')}</div>
-                        <div className="flex gap-2 flex-wrap">
-                            <button className="btn btn-xs btn-outline" disabled={loadingDevice || actionLoading === 'preview'} onClick={handleGeneratePreview}>
-                                <Wand2 size={14} className="mr-1" />{t('accounts.device_fingerprint_dialog.generate_and_bind')}
-                            </button>
-                            <button className="btn btn-xs btn-outline btn-error" disabled={loadingDevice || actionLoading === 'restore'} onClick={handleRestoreOriginalConfirm}>
-                                <RotateCcw size={14} className="mr-1" />{t('accounts.device_fingerprint_dialog.restore_original')}
-                            </button>
-                            {isTauri() && (
-                                <button className="btn btn-xs btn-outline" disabled={actionLoading === 'open-folder'} onClick={handleOpenFolder}>
-                                    <FolderOpen size={14} className="mr-1" />{t('accounts.device_fingerprint_dialog.open_storage_directory')}
-                                </button>
-                            )}
-                        </div>
-                    </div>
-                    {actionMessage && <div className="text-xs text-blue-600 dark:text-blue-300">{actionMessage}</div>}
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <div className="p-4 rounded-xl border border-gray-100 dark:border-base-200 bg-white dark:bg-base-100 shadow-sm">
-                            <div className="flex items-center justify-between mb-1">
-                                <div className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t('accounts.device_fingerprint_dialog.current_storage')}</div>
-                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-300 border border-blue-100 dark:border-blue-400/40">{t('accounts.device_fingerprint_dialog.effective')}</span>
+                {keys.map((key) => {
+                    const a = left?.[key],
+                        b = right?.[key];
+                    return (
+                        <div className="ag-fp-row" role="row" key={key}>
+                            <code role="rowheader">{fields[key]}</code>
+                            <div role="cell">
+                                <small>{from}</small>
+                                {cell(from, fields[key], a, b)}
                             </div>
-                            <p className="text-[10px] text-gray-400 dark:text-gray-500 mb-2">{t('accounts.device_fingerprint_dialog.current_storage_desc')}</p>
-                            {loadingDevice ? <div className="text-xs text-gray-400">{t('accounts.device_fingerprint_dialog.loading')}</div> : renderProfile(deviceProfiles?.current_storage)}
-                        </div>
-                        <div className="p-4 rounded-xl border border-gray-100 dark:border-base-200 bg-white dark:bg-base-100 shadow-sm">
-                            <div className="flex items-center justify-between mb-1">
-                                <div className="text-xs font-semibold text-gray-600 dark:text-gray-300">{t('accounts.device_fingerprint_dialog.account_binding')}</div>
-                                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-300 border border-amber-100 dark:border-amber-400/40">{t('accounts.device_fingerprint_dialog.pending_application')}</span>
-                            </div>
-                            <p className="text-[10px] text-gray-400 dark:text-gray-500 mb-2">{t('accounts.device_fingerprint_dialog.account_binding_desc')}</p>
-                            {/* Bound fingerprint = the one with is_current in current history */}
-                            {loadingDevice ? (
-                                <div className="text-xs text-gray-400">{t('accounts.device_fingerprint_dialog.loading')}</div>
-                            ) : (
-                                renderProfile(deviceProfiles?.history?.find(h => h.is_current)?.profile)
-                            )}
-                        </div>
-                    </div>
-                    <div className="p-3 rounded-xl border border-gray-100 dark:border-base-200 bg-white dark:bg-base-100">
-                        <div className="text-xs font-semibold text-gray-700 dark:text-gray-200 mb-2">{t('accounts.device_fingerprint_dialog.historical_fingerprints')}</div>
-                        {loadingDevice ? (
-                            <div className="text-xs text-gray-400">{t('accounts.device_fingerprint_dialog.loading')}</div>
-                        ) : (
-                            <div className="space-y-2">
-                                {deviceProfiles?.history && deviceProfiles.history.map(v => (
-                                    <HistoryRow
-                                        id={v.id}
-                                        key={v.id}
-                                        label={v.label || v.id}
-                                        createdAt={v.created_at}
-                                        profile={v.profile}
-                                        isCurrent={v.is_current}
-                                        onRestore={() => handleRestoreVersion(v.id)}
-                                        onDelete={() => handleDeleteVersion(v.id, v.is_current)}
-                                        loadingKey={actionLoading}
-                                    />
-                                ))}
-                                {(!deviceProfiles?.history || deviceProfiles.history.length === 0) && !deviceProfiles?.baseline && (
-                                    <div className="text-xs text-gray-400">{t('accounts.device_fingerprint_dialog.no_history')}</div>
+                            <div role="cell">
+                                <small>{to}</small>
+                                {a && a === b && !full ? (
+                                    <span className="ag-fp-match">
+                                        <Check size={14} />
+                                        {t(prefix + (preview ? '.unchanged' : '.matches'))}
+                                    </span>
+                                ) : (
+                                    cell(to, fields[key], b, a)
                                 )}
                             </div>
+                        </div>
+                    );
+                })}
+            </div>
+            <span className="ag-fp-sr" role="status">
+                {feedback && t(feedback.ok ? 'common.copied' : 'common.copy_failed')}
+            </span>
+        </>
+    );
+}
+
+function ProfileStatus({ local, bound }: { local?: DeviceProfile | null; bound?: DeviceProfile | null }) {
+    const { t } = useTranslation('translation', { keyPrefix: prefix });
+    if (!bound || !local)
+        return (
+            <span className="ag-fp-badge">
+                <CircleDashed size={13} />
+                {t(bound ? 'noLocal' : 'unbound')}
+            </span>
+        );
+    const n = keys.filter((k) => local[k] !== bound[k]).length;
+    return n ? (
+        <span className="ag-fp-badge different">
+            <EqualNot size={13} />
+            {t('different', { n })}
+        </span>
+    ) : (
+        <span className="ag-fp-badge same">
+            <CircleCheck size={13} />
+            {t('same')}
+        </span>
+    );
+}
+
+export default function DeviceFingerprintDialog({
+    account,
+    onClose,
+}: {
+    account: Account;
+    onClose: () => void;
+}) {
+    const { t: common, i18n } = useTranslation();
+    const { t } = useTranslation('translation', { keyPrefix: prefix });
+    const id = account.id;
+    const [data, setData] = useState<DeviceProfilesResponse>();
+    const [readError, setReadError] = useState(false);
+    const [changed, setChanged] = useState(false);
+    const [revision, setRevision] = useState(0);
+    const [tab, setTab] = useState<Tab>('current');
+    const [full, setFull] = useState(false);
+    const [preview, setPreview] = useState<Preview>();
+    const [deleting, setDeleting] = useState<string>();
+    const [busy, setBusy] = useState<Action>();
+    const [failure, setFailure] = useState<Action>();
+    const locked = useRef(false);
+    const body = useRef<HTMLDivElement>(null);
+    const focus = useRef<string>('');
+    const history = (data?.history ?? []).slice().sort((a, b) => b.created_at - a.created_at);
+    // Restoring the baseline clears every history flag. Only old servers omit bound_profile.
+    const bound =
+        data?.bound_profile === undefined ? history.find((h) => h.is_current)?.profile : data.bound_profile;
+
+    useEffect(() => {
+        let stale = false;
+        getDeviceProfiles(id)
+            .then((result) => {
+                if (!stale) setData(result);
+            })
+            .catch(() => {
+                if (!stale) setReadError(true);
+            });
+        return () => {
+            stale = true;
+        };
+    }, [id, revision]);
+
+    useLayoutEffect(() => {
+        const key = focus.current;
+        const panel = body.current;
+        if (!key || !panel) return;
+        const control = panel.closest('dialog')?.querySelector<HTMLButtonElement>(`[data-fp="${key}"]`);
+        if (control && !control.disabled) {
+            control.focus({ preventScroll: true });
+            focus.current = '';
+        }
+    });
+
+    function reload() {
+        setData(undefined);
+        setReadError(false);
+        setRevision((n) => n + 1);
+        focus.current = tab;
+    }
+    function navigate(next: Tab, candidate?: Preview) {
+        setTab(next);
+        setPreview(candidate);
+        setDeleting(undefined);
+        setFailure(undefined);
+        setFull(false);
+        if (body.current) body.current.scrollTop = 0;
+        focus.current = candidate ? 'back' : next;
+    }
+    function dismiss() {
+        if (locked.current) return;
+        if (deleting) {
+            setDeleting(undefined);
+            setFailure(undefined);
+            focus.current = 'history';
+        } else if (preview) {
+            navigate(tab);
+            if (preview.kind !== 'version') focus.current = preview.kind === 'new' ? 'create' : 'original';
+        } else onClose();
+    }
+    async function run(action: Action, fn: () => Promise<void>) {
+        if (locked.current) return;
+        locked.current = true;
+        setBusy(action);
+        setFailure(undefined);
+        try {
+            await fn();
+        } catch {
+            setFailure(action);
+            focus.current = action;
+        } finally {
+            locked.current = false;
+            setBusy(undefined);
+        }
+    }
+    function commit(action: 'save' | 'remove', write: () => Promise<unknown>) {
+        void run(action, async () => {
+            await write();
+            setChanged(true);
+            navigate(action === 'remove' ? 'history' : 'current');
+            // A failed read after a successful write must only retry the read.
+            reload();
+            focus.current = action === 'remove' ? 'history' : 'current';
+            void useAccountStore.getState().fetchAccounts(true);
+        });
+    }
+    function save() {
+        if (!preview) return;
+        if (preview.kind === 'new') commit('save', () => bindDeviceProfileWithProfile(id, preview.profile));
+        else {
+            const version = preview.kind === 'version' ? preview.version.id : 'baseline';
+            commit('save', () => restoreDeviceVersion(id, version));
+        }
+    }
+    function stamp(v: DeviceProfileVersion) {
+        return new Date(v.created_at * 1000).toLocaleString(i18n.language, {
+            dateStyle: 'medium',
+            timeStyle: 'short',
+        });
+    }
+    function source(v: DeviceProfileVersion) {
+        if (v.label === 'auto_generated') return t('auto');
+        if (v.label === 'capture') return t('captured');
+        if (v.label === 'generate' || v.label === 'generated') return t('manual');
+        return v.label || t('saved');
+    }
+    const disabled = !!busy;
+    const spinner = <LoaderCircle className="ag-spin" size={15} />;
+    const expand = (
+        <button data-fp="expand" className="ag-link" aria-pressed={full} onClick={() => setFull(!full)}>
+            {full ? <EyeOff size={15} /> : <Eye size={15} />}
+            {t(full ? 'collapse' : 'expand')}
+        </button>
+    );
+    const versions =
+        tab !== 'history' || preview ? null : history.length === 0 ? (
+            <div className="ag-fp-empty">
+                <FileClock size={23} />
+                {t('empty')}
+            </div>
+        ) : (
+            history.map((v) => (
+                <div className="ag-fp-version" key={v.id}>
+                    <span className="ag-fp-symbol">
+                        {v.is_current ? <Fingerprint size={17} /> : <History size={16} />}
+                    </span>
+                    <div className="ag-fp-name">
+                        <div>
+                            <b>{source(v)}</b>
+                            {v.is_current && <span className="ag-fp-badge same">{t('bound')}</span>}
+                        </div>
+                        <time>{stamp(v)}</time>
+                    </div>
+                    <div className="ag-fp-buttons">
+                        {v.is_current ? (
+                            <button
+                                className="ag-flat"
+                                disabled={disabled}
+                                onClick={() => navigate('current')}
+                            >
+                                <Eye size={14} />
+                                {t('view')}
+                            </button>
+                        ) : deleting === v.id ? (
+                            <>
+                                <button
+                                    data-fp="keep"
+                                    className="ag-flat"
+                                    disabled={disabled}
+                                    onClick={dismiss}
+                                >
+                                    {common('common.cancel')}
+                                </button>
+                                <button
+                                    data-fp="remove"
+                                    className="ag-danger"
+                                    disabled={disabled}
+                                    onClick={() => commit('remove', () => deleteDeviceVersion(id, v.id))}
+                                >
+                                    {busy === 'remove' && spinner}
+                                    {t('confirmDelete')}
+                                </button>
+                            </>
+                        ) : (
+                            <>
+                                <button
+                                    data-fp="restore"
+                                    disabled={disabled}
+                                    onClick={() =>
+                                        navigate('history', {
+                                            kind: 'version',
+                                            profile: v.profile,
+                                            version: v,
+                                        })
+                                    }
+                                >
+                                    <RotateCcw size={14} />
+                                    {t('restore')}
+                                </button>
+                                <button
+                                    data-fp="ask"
+                                    className="ag-ico"
+                                    disabled={disabled}
+                                    title={t('delete')}
+                                    aria-label={t('delete') + ' · ' + stamp(v)}
+                                    onClick={() => {
+                                        setDeleting(v.id);
+                                        setFailure(undefined);
+                                        focus.current = 'keep';
+                                    }}
+                                >
+                                    <Trash2 size={15} />
+                                </button>
+                            </>
                         )}
                     </div>
                 </div>
-            </div>
-            <div className="modal-backdrop bg-black/40 backdrop-blur-sm" onClick={onClose}></div>
-            {confirmProfile && confirmType && (
-                <ConfirmDialog
-                    profile={confirmProfile}
-                    type={confirmType}
-                    onCancel={() => {
-                        if (actionLoading) return;
-                        setConfirmProfile(null);
-                        setConfirmType(null);
-                    }}
-                    onConfirm={confirmType === 'generate' ? handleConfirmGenerate : handleRestoreOriginal}
-                    loading={!!actionLoading}
-                />
-            )}
-        </div>,
-        document.body
-    );
-}
-
-interface HistoryRowProps {
-    id?: string;
-    label: string;
-    createdAt: number;
-    profile: DeviceProfile;
-    onRestore: () => void;
-    onDelete?: () => void;
-    isCurrent?: boolean;
-    loadingKey?: string | null;
-}
-
-function HistoryRow({ id, label, createdAt, profile, onRestore, onDelete, isCurrent, loadingKey }: HistoryRowProps) {
-    const { t } = useTranslation();
-    const key = id || label;
-    return (
-        <div className="flex items-start justify-between p-2 rounded-lg border border-gray-100 dark:border-base-200 hover:border-indigo-200 dark:hover:border-indigo-500/40 transition-colors">
-            <div className="text-[11px] text-gray-600 dark:text-gray-300 flex-1">
-                <div className="font-semibold">{label}{isCurrent && <span className="ml-2 text-[10px] text-blue-500">{t('accounts.device_fingerprint_dialog.current')}</span>}</div>
-                {createdAt > 0 && <div className="text-[10px] text-gray-400">{new Date(createdAt * 1000).toLocaleString()}</div>}
-                <div className="mt-1 text-[10px] font-mono text-gray-500">
-                    <div>machineId: {profile.machine_id}</div>
-                    <div>macMachineId: {profile.mac_machine_id}</div>
-                    <div>devDeviceId: {profile.dev_device_id}</div>
-                    <div>sqmId: {profile.sqm_id}</div>
-                </div>
-            </div>
-            <div className="flex gap-2 ml-2">
-                <button className="btn btn-xs btn-outline" disabled={loadingKey === `restore-${key}` || isCurrent} onClick={onRestore} title={t('accounts.device_fingerprint_dialog.restore')}>{t('accounts.device_fingerprint_dialog.restore')}</button>
-                {!isCurrent && onDelete && (
-                    <button className="btn btn-xs btn-outline btn-error" disabled={loadingKey === `delete-${key}`} onClick={onDelete} title={t('accounts.device_fingerprint_dialog.delete_version')}>
-                        <Trash2 size={14} />
+            ))
+        );
+    const tabs = (
+        <div className="ag-fp-tabs">
+            <div className="ag-seg" role="tablist" aria-label={t('title')}>
+                {(['current', 'history'] as const).map((key) => (
+                    <button
+                        role="tab"
+                        data-fp={key}
+                        key={key}
+                        aria-selected={tab === key}
+                        tabIndex={tab === key ? 0 : -1}
+                        disabled={disabled}
+                        onClick={() => navigate(key)}
+                        onKeyDown={(event) => {
+                            if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                                event.preventDefault();
+                                navigate(key === 'current' ? 'history' : 'current');
+                            }
+                        }}
+                    >
+                        {t(key)}
+                        {key === 'history' && <span className="ag-dim">{history.length}</span>}
                     </button>
-                )}
+                ))}
             </div>
+            {tab === 'current' && <ProfileStatus local={data?.current_storage} bound={bound} />}
         </div>
     );
-}
-
-function ConfirmDialog({ profile, type, onConfirm, onCancel, loading }: { profile: DeviceProfile; type: 'generate' | 'restoreOriginal'; onConfirm: () => void; onCancel: () => void; loading?: boolean }) {
-    const { t } = useTranslation();
-    const title = type === 'generate' ? t('accounts.device_fingerprint_dialog.confirm_generate_title') : t('accounts.device_fingerprint_dialog.confirm_restore_title');
-    const desc =
-        type === 'generate'
-            ? t('accounts.device_fingerprint_dialog.confirm_generate_desc')
-            : t('accounts.device_fingerprint_dialog.confirm_restore_desc');
-    return createPortal(
-        <div className="modal modal-open z-[140]">
-            <div className="modal-box max-w-sm bg-white dark:bg-base-100 rounded-2xl shadow-2xl p-6 text-center">
-                <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-blue-50 text-blue-500 dark:bg-blue-500/10 dark:text-blue-300">
-                    <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                        <path d="M12 9v4" strokeLinecap="round" strokeLinejoin="round" />
-                        <path d="M12 17h.01" strokeLinecap="round" strokeLinejoin="round" />
-                        <path d="M10 2h4l8 8v4l-8 8h-4l-8-8v-4z" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
+    const isNew = preview?.kind === 'new';
+    return (
+        <Dialog
+            title={t('title')}
+            className="ag-fp"
+            busy={disabled}
+            close={dismiss}
+            heading={
+                <div className="ag-fp-head">
+                    <span className="ag-fp-symbol">
+                        <Fingerprint size={22} />
+                    </span>
+                    <div>
+                        <h2>{t('title')}</h2>
+                        <bdi title={account.email}>{account.email}</bdi>
+                    </div>
                 </div>
-                <h3 className="font-bold text-lg text-gray-900 dark:text-base-content mb-1">{title}</h3>
-                <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">{desc}</p>
-                <div className="text-xs font-mono text-gray-600 dark:text-gray-300 bg-gray-50 dark:bg-base-200/60 border border-gray-100 dark:border-base-200 rounded-lg p-3 text-left space-y-1">
-                    <div><span className="font-semibold">machineId:</span> {profile.machine_id}</div>
-                    <div><span className="font-semibold">macMachineId:</span> {profile.mac_machine_id}</div>
-                    <div><span className="font-semibold">devDeviceId:</span> {profile.dev_device_id}</div>
-                    <div><span className="font-semibold">sqmId:</span> {profile.sqm_id}</div>
-                </div>
-                <div className="mt-5 flex gap-3 justify-center">
-                    <button className="btn btn-sm min-w-[100px]" onClick={onCancel} disabled={!!loading}>{t('accounts.device_fingerprint_dialog.cancel')}</button>
-                    <button className="btn btn-sm btn-primary min-w-[100px]" onClick={onConfirm} disabled={!!loading}>{loading ? t('accounts.device_fingerprint_dialog.processing') : t('accounts.device_fingerprint_dialog.confirm')}</button>
-                </div>
+            }
+            actions={
+                <button
+                    className="ag-flat ag-fp-folder"
+                    data-fp="folder"
+                    disabled={disabled}
+                    title={t('openFolder')}
+                    aria-label={t('openFolder')}
+                    onClick={() => void run('folder', openDeviceFolder)}
+                >
+                    {busy === 'folder' ? spinner : <FolderOpen size={15} />}
+                    <span>{t('folder')}</span>
+                </button>
+            }
+        >
+            <div className="ag-fp-body" ref={body} data-preview={!!preview}>
+                {readError ? (
+                    <div className="ag-fp-empty" role="alert">
+                        <CircleAlert size={23} />
+                        <b>{t(changed ? 'refreshError' : 'readError')}</b>
+                        <button data-fp="retry" onClick={reload}>
+                            <RefreshCw size={14} />
+                            {common('common.retry')}
+                        </button>
+                    </div>
+                ) : !data ? (
+                    <div className="ag-fp-empty" role="status">
+                        {spinner}
+                        {common('common.loading')}
+                    </div>
+                ) : (
+                    <>
+                        {preview ? (
+                            <div className="ag-fp-preview">
+                                <div>
+                                    <h3>
+                                        {isNew ? <WandSparkles size={16} /> : <RotateCcw size={16} />}
+                                        {t('previewTitle.' + preview.kind)}
+                                    </h3>
+                                    {preview.kind === 'version' && (
+                                        <span>
+                                            {source(preview.version)} · {stamp(preview.version)}
+                                        </span>
+                                    )}
+                                </div>
+                                {expand}
+                            </div>
+                        ) : (
+                            tabs
+                        )}
+                        {tab === 'history' && !preview ? (
+                            <div role="tabpanel" aria-label={t('history')}>
+                                {versions}
+                            </div>
+                        ) : (
+                            <>
+                                <Comparison
+                                    left={preview ? bound : data.current_storage}
+                                    right={preview ? preview.profile : bound}
+                                    preview={!!preview}
+                                    full={full}
+                                />
+                                <div className="ag-fp-note">
+                                    <p>
+                                        <Info size={14} />
+                                        {t(
+                                            preview
+                                                ? isNew
+                                                    ? 'confirmNew'
+                                                    : 'confirmRestore'
+                                                : !bound
+                                                  ? 'unboundHint'
+                                                  : !data.current_storage
+                                                    ? 'noLocalHint'
+                                                    : 'hint',
+                                        )}
+                                    </p>
+                                    {!preview && expand}
+                                </div>
+                                {!preview && !data.baseline && (
+                                    <span className="ag-fp-missing">{t('noBaseline')}</span>
+                                )}
+                            </>
+                        )}
+                    </>
+                )}
             </div>
-            <div className="modal-backdrop bg-black/30" onClick={onCancel}></div>
-        </div>,
-        document.body
+            {failure && (
+                <div role="alert" className="ag-fp-error ag-fp-message">
+                    {t('failure.' + failure)}
+                </div>
+            )}
+            {data && (tab === 'current' || preview) && (
+                <footer className="ag-fp-footer">
+                    {preview ? (
+                        <>
+                            <button data-fp="back" disabled={disabled} onClick={dismiss}>
+                                {common('common.cancel')}
+                            </button>
+                            <button className="ag-main" data-fp="save" disabled={disabled} onClick={save}>
+                                {busy === 'save' ? spinner : <Check size={15} />}
+                                {t(isNew ? 'bind' : 'confirm')}
+                            </button>
+                        </>
+                    ) : (
+                        <>
+                            <button
+                                data-fp="original"
+                                disabled={!data.baseline || disabled}
+                                onClick={() =>
+                                    data.baseline &&
+                                    navigate('current', { kind: 'baseline', profile: data.baseline })
+                                }
+                            >
+                                <RotateCcw size={15} />
+                                {t('original')}
+                            </button>
+                            <button
+                                className="ag-main"
+                                data-fp="create"
+                                disabled={disabled}
+                                onClick={() =>
+                                    void run('create', async () =>
+                                        navigate('current', {
+                                            kind: 'new',
+                                            profile: await previewGenerateProfile(),
+                                        }),
+                                    )
+                                }
+                            >
+                                {busy === 'create' ? spinner : <WandSparkles size={15} />}
+                                {t('create')}
+                            </button>
+                        </>
+                    )}
+                </footer>
+            )}
+        </Dialog>
     );
 }

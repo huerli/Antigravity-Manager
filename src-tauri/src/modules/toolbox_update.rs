@@ -1,10 +1,10 @@
 use serde_json::Value;
-use std::{
-    path::Path,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::path::Path;
 use tauri::{async_runtime::spawn_blocking, AppHandle, Emitter, Manager, State};
 use toolbox_updater::{InstallOutcome, UpdaterConfig};
+
+mod transfer;
+pub use transfer::UpdateTransfer;
 
 pub const CONFIG: UpdaterConfig = UpdaterConfig {
     slug: "antigravity-tools",
@@ -16,19 +16,6 @@ pub const CONFIG: UpdaterConfig = UpdaterConfig {
     linux_ext: "deb",
     macos_ext: "dmg",
 };
-
-#[derive(Default)]
-pub struct UpdateTransfer(AtomicU64);
-
-impl UpdateTransfer {
-    pub fn cancel(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn ticket(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
-}
 
 pub async fn check_for_version(current_version: String) -> Result<Value, String> {
     spawn_blocking(move || toolbox_updater::check_update(&CONFIG, &current_version, &|| Ok(())))
@@ -57,14 +44,7 @@ pub async fn toolbox_download_update(app: AppHandle, version: String) -> Result<
     let ticket = app.state::<UpdateTransfer>().ticket();
     spawn_blocking(move || {
         let state = app.state::<UpdateTransfer>();
-        let check = || {
-            if state.ticket() == ticket {
-                Ok(())
-            } else {
-                Err("已取消下载".to_string())
-            }
-        };
-        toolbox_updater::download_update(&CONFIG, &root, &version, &check, &|progress| {
+        state.download(&CONFIG, &root, &version, ticket, &|progress| {
             let _ = app.emit("update-progress", progress);
         })
     })

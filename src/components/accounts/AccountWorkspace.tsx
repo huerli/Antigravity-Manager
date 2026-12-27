@@ -11,6 +11,7 @@ import {
 } from '../../utils/dashboardGreeting';
 import { isTauri } from '../../utils/env';
 import { Dialog } from '../layout/Workbench';
+import { UpdateBadge } from '../UpdateNotification';
 import { showToast } from '../common/ToastContainer';
 import AddAccountDialog from './AddAccountDialog';
 import AccountTransfer from './AccountTransfer';
@@ -136,8 +137,9 @@ export function useWorkspace() {
     const stamp = rows.reduce((time, r) => Math.max(time, r.account.quota?.last_updated ?? 0), 0);
     const header = (
         <div className="ag-head">
-            <div className="ag-bar">
+            <div className="ag-bar ag-wrap">
                 <h1>{t('nav.dashboard')}</h1>
+                <UpdateBadge />
                 {stamp > 0 && (
                     <span className="ag-dim">
                         {t('wb.updated', {
@@ -193,29 +195,39 @@ export function useWorkspace() {
     const dialog =
         selection?.action === 'add' ? (
             <AddAccountDialog onClose={close} onViewQuota={showDetails} />
-        ) : !row ? null : selection?.action === 'quota' ? (
-            <AccountDetailsDialog key={row.account.id} row={row} onClose={close}>
-                <div className="ag-bar ag-wrap ag-detail-actions">
-                    <button
-                        className="ag-smallbtn"
-                        onClick={() => setSelection({ action: 'label', id: row.account.id })}
-                    >
-                        <Tag size={14} />
-                        {t('wb.tag')}
-                    </button>
-                    {isTauri() && (
+        ) : !row ? null : selection?.action === 'quota' || selection?.action === 'device' ? (
+            <>
+                <AccountDetailsDialog key={row.account.id} row={row} onClose={close}>
+                    <div className="ag-bar ag-wrap ag-detail-actions">
                         <button
                             className="ag-smallbtn"
-                            onClick={() => setSelection({ action: 'device', id: row.account.id })}
+                            onClick={() => setSelection({ action: 'label', id: row.account.id })}
                         >
-                            <Fingerprint size={14} />
-                            {t('wb.device')}
+                            <Tag size={14} />
+                            {t('wb.tag')}
                         </button>
-                    )}
-                </div>
-            </AccountDetailsDialog>
-        ) : selection?.action === 'device' ? (
-            <DeviceFingerprintDialog account={row.account} onClose={close} />
+                        {isTauri() && (
+                            <button
+                                className="ag-smallbtn"
+                                onClick={(event) => {
+                                    event.currentTarget.focus({ preventScroll: true });
+                                    setSelection({ action: 'device', id: row.account.id });
+                                }}
+                            >
+                                <Fingerprint size={14} />
+                                {t('wb.device')}
+                            </button>
+                        )}
+                    </div>
+                </AccountDetailsDialog>
+                {selection.action === 'device' && (
+                    <DeviceFingerprintDialog
+                        key={row.account.id + '-device'}
+                        account={row.account}
+                        onClose={() => showDetails(row.account.id)}
+                    />
+                )}
+            </>
         ) : (
             <LabelDialog row={row} close={close} />
         );

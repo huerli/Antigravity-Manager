@@ -1,0 +1,403 @@
+/* Keep the native details dialog mounted so closing the fingerprint dialog restores focus. */
+.ag-shell .ag-account-dialog:has(+ .ag-fp[open]) {
+    opacity: 0;
+}
+.ag-shell .ag-account-dialog:has(+ .ag-fp[open])::backdrop {
+    background: transparent;
+}
+.ag-shell dialog.ag-fp {
+    --fp-pad: 21px;
+    --fp-secondary: light-dark(#5d6980, #adb6ca);
+    width: min(594px, calc(100% - 16px));
+    max-height: calc(100% - 24px);
+    padding: 0;
+    border: 1px solid var(--line);
+    box-shadow:
+        0 20px 60px #090d252c,
+        0 6px 20px #10152f12;
+    overflow: hidden;
+    container-type: inline-size;
+}
+.ag-shell dialog.ag-fp[open],
+.ag-shell .ag-fp .ag-modalcontent {
+    display: flex;
+    flex-direction: column;
+}
+.ag-shell .ag-fp .ag-modalcontent {
+    padding: 0;
+    gap: 0;
+    min-height: 0;
+}
+.ag-fp .ag-dialoghead,
+.ag-fp-footer {
+    padding: 15px var(--fp-pad);
+    flex: none;
+}
+.ag-fp .ag-dialoghead {
+    border-bottom: 1px solid var(--line);
+}
+.ag-fp-head,
+.ag-fp-symbol,
+.ag-fp-tabs,
+.ag-fp-badge,
+.ag-fp-buttons,
+.ag-fp-match,
+.ag-fp-version,
+.ag-fp-footer,
+.ag-fp-note,
+.ag-fp-preview,
+.ag-fp-preview h3,
+.ag-fp-name > div,
+.ag-fp-empty {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.ag-fp-head {
+    flex: 1;
+    min-width: 0;
+}
+.ag-fp-head > div {
+    min-width: 0;
+}
+.ag-fp-head bdi {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: text;
+}
+.ag-fp-head bdi,
+.ag-fp-name time,
+.ag-fp-preview span,
+.ag-fp-note,
+.ag-fp .ag-fp-folder {
+    font-size: 12px;
+    color: var(--fp-secondary);
+}
+.ag-fp .ag-fp-folder {
+    padding: 4px 7px;
+}
+.ag-fp-symbol {
+    flex: none;
+    justify-content: center;
+    width: 39px;
+    height: 39px;
+    background: var(--sel);
+    color: var(--seltext);
+    border-radius: 12px;
+}
+.ag-fp-body {
+    min-height: 0;
+    padding: 16px var(--fp-pad);
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+}
+.ag-fp-tabs,
+.ag-fp-footer,
+.ag-fp-note,
+.ag-fp-preview,
+.ag-fp-name > div {
+    flex-wrap: wrap;
+    justify-content: space-between;
+}
+.ag-fp-tabs {
+    position: sticky;
+    top: -16px;
+    z-index: 1;
+    padding: 14px 0;
+    margin: -14px 0 0;
+    background: var(--paper);
+}
+.ag-shell .ag-fp .ag-seg button {
+    min-height: 29px;
+    padding: 5px 12px;
+    font-size: 13px;
+}
+.ag-shell .ag-fp .ag-seg button[aria-selected='true'] {
+    background: var(--paper);
+    box-shadow:
+        0 1px 4px #1420451c,
+        0 0 0 1px #60648c10;
+    color: var(--ink);
+    font-weight: 600;
+}
+.ag-fp-badge {
+    font-size: 12px;
+    border-radius: 20px;
+    padding: 3px 9px;
+    background: var(--quiet);
+    font-weight: 500;
+    gap: 4px;
+    color: var(--fp-secondary);
+}
+.ag-fp-badge.different {
+    background: var(--warnbg);
+    color: var(--warning);
+}
+.ag-fp-badge.same {
+    background: color-mix(in srgb, var(--good) 10%, var(--paper));
+    color: var(--good);
+}
+.ag-fp-table {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+}
+.ag-fp-row {
+    display: grid;
+    align-items: center;
+    grid-template-columns: minmax(106px, 0.87fr) 1.15fr 1.15fr;
+    gap: 8px;
+    padding: 3px 13px;
+    min-height: 43px;
+    font-size: 12px;
+}
+.ag-fp-row + .ag-fp-row {
+    border-top: 1px solid var(--line);
+}
+.ag-fp-cols {
+    background: var(--subtle);
+    color: var(--fp-secondary);
+    font-weight: 500;
+    min-height: 34px;
+}
+.ag-fp-cols span:last-child,
+.ag-fp-preview h3 {
+    color: var(--seltext);
+}
+.ag-fp-body[data-preview='true'] .ag-fp-cols {
+    background: var(--sel);
+}
+.ag-fp-row code {
+    font:
+        12px/1.5 'SFMono-Regular',
+        Consolas,
+        'Liberation Mono',
+        monospace;
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
+.ag-fp-row > code {
+    font-weight: 600;
+    letter-spacing: -0.2px;
+}
+.ag-fp-row div {
+    min-width: 0;
+}
+.ag-fp-row small {
+    display: none;
+}
+.ag-fp-row button.ag-fp-copy {
+    white-space: normal;
+    color: var(--fp-secondary);
+    padding: 5px;
+    margin-inline-start: -5px;
+    min-height: 30px;
+    text-align: left;
+    gap: 6px;
+}
+.ag-fp-row button.ag-fp-copy:hover:not(:disabled) {
+    background: var(--sel);
+    color: var(--seltext);
+}
+.ag-fp-copy svg:not(.ag-fp-ok, .ag-fp-error) {
+    opacity: 0.75;
+}
+.ag-fp-match,
+.ag-fp-ok {
+    color: var(--good);
+    gap: 4px;
+}
+.ag-fp-note {
+    margin-top: 11px;
+    align-items: baseline;
+    gap: 5px;
+}
+.ag-fp-note p {
+    display: flex;
+    gap: 5px;
+    flex: 1 1 250px;
+}
+.ag-fp-note p svg {
+    margin-top: 2px;
+}
+.ag-fp button.ag-link {
+    font-size: 12px;
+    margin-left: auto;
+}
+.ag-fp-missing {
+    color: var(--warning);
+    font-size: 12px;
+}
+.ag-fp-footer {
+    border-top: 1px solid var(--line);
+    gap: 7px;
+}
+.ag-fp-preview {
+    margin-bottom: 13px;
+    overflow-wrap: anywhere;
+}
+.ag-fp-preview h3 {
+    gap: 6px;
+    margin-bottom: 3px;
+}
+.ag-fp-version {
+    border-top: 1px solid var(--line);
+    min-height: 66px;
+    flex-wrap: wrap;
+    padding: 10px 0;
+}
+.ag-fp-version .ag-fp-symbol {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    color: var(--fp-secondary);
+    background: var(--quiet);
+}
+.ag-fp-name {
+    flex: 1 1 144px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.ag-fp-name > div {
+    justify-content: flex-start;
+    gap: 7px;
+}
+.ag-fp-name .same {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 5px;
+}
+.ag-fp-buttons {
+    margin-left: auto;
+    gap: 5px;
+}
+.ag-fp-buttons button {
+    min-height: 30px;
+    font-size: 12px;
+    padding: 4px 9px;
+}
+.ag-fp-buttons button.ag-ico:hover:not(:disabled) {
+    color: var(--bad);
+    background: color-mix(in srgb, var(--bad) 10%, transparent);
+}
+.ag-fp-empty {
+    flex-direction: column;
+    justify-content: center;
+    text-align: center;
+    min-height: 185px;
+    color: var(--fp-secondary);
+}
+.ag-fp-error {
+    color: var(--bad);
+}
+.ag-fp-message {
+    padding: 6px var(--fp-pad) 10px;
+    font-size: 12px;
+}
+.ag-fp-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+}
+@container (max-width:560px) {
+    .ag-fp .ag-dialoghead,
+    .ag-fp .ag-modalcontent {
+        --fp-pad: 14px;
+    }
+    .ag-fp .ag-fp-folder span,
+    .ag-fp-version .ag-fp-symbol {
+        display: none;
+    }
+    .ag-fp-row {
+        grid-template-columns: 100px 1fr 1fr;
+        gap: 6px;
+        padding-inline: 9px;
+    }
+    .ag-fp-row code {
+        font-size: 11px;
+    }
+    .ag-fp-row button.ag-fp-copy {
+        gap: 4px;
+    }
+    .ag-fp-note p {
+        flex-basis: 100%;
+    }
+}
+@container (max-width:465px) {
+    .ag-fp .ag-dialoghead,
+    .ag-fp .ag-modalcontent {
+        --fp-pad: 12px;
+    }
+    .ag-fp .ag-dialoghead,
+    .ag-fp-head {
+        gap: 7px;
+    }
+    .ag-fp-tabs {
+        gap: 7px;
+    }
+    .ag-shell .ag-fp .ag-seg button {
+        font-size: 12px;
+        padding: 4px 7px;
+    }
+    .ag-fp-badge {
+        font-size: 11px;
+        padding: 3px 6px;
+    }
+    .ag-fp-cols,
+    .ag-fp-buttons button svg:not(:only-child) {
+        display: none;
+    }
+    .ag-fp-row:nth-child(2) {
+        border: 0;
+    }
+    .ag-fp-row {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 2px 6px;
+        padding: 8px 10px 5px;
+    }
+    .ag-fp-row > code {
+        grid-column: span 2;
+        font-size: 12px;
+    }
+    .ag-fp-row small {
+        display: block;
+        color: var(--fp-secondary);
+        font-size: 11px;
+    }
+    .ag-fp-row div:last-child small {
+        color: var(--seltext);
+    }
+    .ag-fp-row .ag-fp-match {
+        min-height: 30px;
+        font-size: 11px;
+    }
+    .ag-fp-row button.ag-fp-copy {
+        gap: 3px;
+    }
+    .ag-fp-version {
+        gap: 7px;
+    }
+    .ag-fp-buttons button {
+        padding-inline: 6px;
+    }
+    .ag-fp .ag-fp-footer button {
+        padding-inline: 8px;
+        font-size: 12px;
+    }
+}
+@container (max-width:350px) {
+    .ag-fp-head .ag-fp-symbol {
+        display: none;
+    }
+    .ag-fp-footer button {
+        flex: 1 1 auto;
+    }
+    .ag-fp-row button.ag-fp-copy code {
+        font-size: 10px;
+    }
+}

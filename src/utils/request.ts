@@ -20,7 +20,6 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_device_profiles': { url: '/api/accounts/:accountId/device-profiles', method: 'GET' },
   'preview_generate_profile': { url: '/api/accounts/device-preview', method: 'POST' },
   'bind_device_profile_with_profile': { url: '/api/accounts/:accountId/bind-device-profile', method: 'POST' },
-  'restore_original_device': { url: '/api/accounts/restore-original', method: 'POST' },
   'restore_device_version': { url: '/api/accounts/:accountId/device-versions/:versionId/restore', method: 'POST' },
   'delete_device_version': { url: '/api/accounts/:accountId/device-versions/:versionId', method: 'DELETE' },
   'open_device_folder': { url: '/api/system/open-folder', method: 'POST' },

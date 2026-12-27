@@ -1,0 +1,100 @@
+/* Measure the console itself so the toolbar also fits beside an expanded sidebar. */
+.debug-embedded {
+    container: debug-console / inline-size;
+    border-color: var(--line);
+}
+.debug-embedded .debug-toolbar {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    padding: 9px;
+    gap: 8px;
+}
+.pref-console .debug-embedded .debug-toolbar,
+.pref-console .debug-embedded .debug-status {
+    background: var(--subtle);
+    color: var(--secondary);
+    border-color: var(--line);
+}
+.debug-embedded .debug-actions button { color: var(--secondary); }
+.debug-embedded .debug-actions button:last-child:hover { color: var(--bad); }
+.debug-embedded .debug-levels {
+    gap: 2px;
+    flex-wrap: wrap;
+    border-color: var(--line);
+    background: var(--paper);
+}
+.debug-embedded .debug-levels button {
+    flex: 1 auto;
+    font-size: 11px;
+    min-height: 26px;
+    padding: 3px 5px;
+    border: 0;
+    border-radius: 5px;
+    color: var(--mut);
+}
+.debug-embedded .debug-levels button[aria-pressed='true'] {
+    background: var(--sel);
+    color: var(--seltext);
+    font-weight: 650;
+}
+.debug-embedded .debug-search { margin: 0; }
+.debug-embedded .debug-search svg { top: 50%; transform: translateY(-50%); }
+.debug-embedded .debug-search input {
+    font-size: 12px;
+    width: 100%;
+    min-height: 32px;
+    padding-left: 29px;
+    color: var(--ink);
+}
+.pref-console .debug-embedded .debug-entries {
+    flex: none;
+    min-height: 118px;
+    max-height: clamp(160px, 36vh, 360px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--paper);
+}
+.pref-console .debug-embedded .debug-empty {
+    min-height: 118px;
+    padding: 10px;
+    text-align: center;
+    color: var(--secondary);
+}
+.debug-embedded .debug-empty :is(svg, p) { opacity: 1; }
+.debug-embedded .debug-empty svg { width: 24px; height: 24px; margin-bottom: 8px; }
+.debug-embedded .debug-line > span,
+.debug-embedded .debug-fields > span { color: var(--secondary); }
+.debug-embedded .debug-line .debug-message,
+.debug-embedded .debug-fields > span:nth-child(even) { color: var(--ink); }
+.debug-embedded .debug-line [data-level='ERROR'] { color: var(--bad); }
+.debug-embedded .debug-line [data-level='WARN'] { color: var(--warning); }
+.debug-embedded .debug-line [data-level='INFO'] { color: var(--seltext); }
+.debug-embedded .debug-message,
+.debug-embedded .debug-fields { overflow-wrap: anywhere; }
+.debug-embedded .debug-fields { grid-template-columns: fit-content(38%) minmax(0, 1fr); }
+.debug-embedded .debug-status {
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: 11px;
+}
+.debug-embedded .debug-counts { gap: 8px; flex-wrap: wrap; }
+.debug-embedded .debug-live { margin-left: auto; gap: 8px; }
+.debug-embedded .debug-live button { min-height: 26px; padding: 3px 7px; }
+.debug-embedded .debug-live span span { background: var(--ok); }
+
+@container debug-console (max-width: 600px) {
+    .debug-embedded .debug-title { display: none; }
+    .debug-embedded .debug-toolbar { grid-template-columns: auto minmax(0, 1fr) auto; }
+}
+@container debug-console (max-width: 498px) {
+    .debug-embedded .debug-toolbar { grid-template-columns: minmax(0, 1fr) auto; }
+    .debug-embedded .debug-levels { grid-column: 1 / -1; }
+    .debug-embedded .debug-line {
+        display: grid;
+        grid-template-columns: auto auto minmax(0, 1fr);
+        row-gap: 3px;
+        padding-block: 7px;
+    }
+    .debug-embedded .debug-target { min-width: 0; max-width: none; }
+    .debug-embedded .debug-message { grid-column: 1 / -1; }
+}

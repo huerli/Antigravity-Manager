@@ -1,13 +1,12 @@
 import { create } from 'zustand';
-import { request as invoke } from '../utils/request';
-import { listen, UnlistenFn } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { isTauri } from '../utils/env';
 import { request } from '../utils/request';
 
 export interface LogEntry {
     id: number;
     timestamp: number;
-    level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' | 'TRACE';
+    level: LogLevel;
     target: string;
     message: string;
     fields: Record<string, string>;
@@ -22,187 +21,121 @@ interface DebugConsoleState {
     filter: LogLevel[];
     searchTerm: string;
     autoScroll: boolean;
-    unlistenFn: UnlistenFn | null;
-    pollInterval: number | null;
-
-    // Actions
     open: () => void;
     close: () => void;
     toggle: () => void;
-    enable: () => Promise<void>;
-    disable: () => Promise<void>;
-    loadLogs: () => Promise<void>;
+    setEnabled: (enabled: boolean) => Promise<void>;
+    checkEnabled: () => Promise<void>;
     clearLogs: () => Promise<void>;
-    addLog: (log: LogEntry) => void;
     setFilter: (levels: LogLevel[]) => void;
     setSearchTerm: (term: string) => void;
     setAutoScroll: (enabled: boolean) => void;
-    startListening: () => Promise<void>;
-    stopListening: () => void;
-    startPolling: () => void;
-    stopPolling: () => void;
-    checkEnabled: () => Promise<void>;
 }
 
 const MAX_LOGS = 5000;
+let statusRevision = 0;
+let clearRevision = 0;
 
-export const useDebugConsole = create<DebugConsoleState>((set, get) => ({
+export const useDebugConsole = create<DebugConsoleState>(set => ({
     isOpen: false,
     isEnabled: false,
     logs: [],
     filter: ['ERROR', 'WARN', 'INFO'],
     searchTerm: '',
     autoScroll: true,
-    unlistenFn: null,
-    pollInterval: null,
-
     open: () => set({ isOpen: true }),
     close: () => set({ isOpen: false }),
-    toggle: () => set((state) => ({ isOpen: !state.isOpen })),
-
-    enable: async () => {
-        try {
-            if (isTauri()) {
-                await invoke('enable_debug_console');
-            } else {
-                await request('enable_debug_console');
-            }
-            set({ isEnabled: true });
-            await get().loadLogs();
-            if (isTauri()) {
-                await get().startListening();
-            } else {
-                get().startPolling();
-            }
-        } catch (error) {
-            console.error('Failed to enable debug console:', error);
-        }
+    toggle: () => set(state => ({ isOpen: !state.isOpen })),
+    setFilter: filter => set({ filter }),
+    setSearchTerm: searchTerm => set({ searchTerm }),
+    setAutoScroll: autoScroll => set({ autoScroll }),
+    setEnabled: async enabled => {
+        ++statusRevision;
+        await request(enabled ? 'enable_debug_console' : 'disable_debug_console');
+        set({ isEnabled: enabled });
     },
-
-    startPolling: () => {
-        if (get().pollInterval) return;
-        const interval = window.setInterval(async () => {
-            if (get().isEnabled && get().isOpen) {
-                await get().loadLogs();
-            }
-        }, 2000);
-        set({ pollInterval: interval });
-    },
-
-    stopPolling: () => {
-        const { pollInterval } = get();
-        if (pollInterval) {
-            clearInterval(pollInterval);
-            set({ pollInterval: null });
-        }
-    },
-
-    disable: async () => {
-        try {
-            if (isTauri()) {
-                await invoke('disable_debug_console');
-            } else {
-                await request('disable_debug_console');
-            }
-            if (isTauri()) {
-                get().stopListening();
-            } else {
-                get().stopPolling();
-            }
-            set({ isEnabled: false });
-        } catch (error) {
-            console.error('Failed to disable debug console:', error);
-        }
-    },
-
-    loadLogs: async () => {
-        try {
-            let logs: LogEntry[];
-            if (isTauri()) {
-                logs = await invoke<LogEntry[]>('get_debug_console_logs');
-            } else {
-                logs = await request<LogEntry[]>('get_debug_console_logs');
-            }
-            set({ logs: Array.isArray(logs) ? logs : [] });
-        } catch (error) {
-            console.error('Failed to load logs:', error);
-        }
-    },
-
-    clearLogs: async () => {
-        console.log('[DebugConsole] Clearing logs...');
-        set({ logs: [] }); // Clear immediately in frontend
-        try {
-            if (isTauri()) {
-                await invoke('clear_debug_console_logs');
-            } else {
-                await request('clear_debug_console_logs');
-            }
-            console.log('[DebugConsole] Backend log buffer cleared');
-        } catch (error) {
-            console.error('[DebugConsole] Failed to clear background logs:', error);
-        }
-    },
-
-    addLog: (log: LogEntry) => {
-        set((state) => {
-            const newLogs = [...state.logs, log];
-            // Keep only last MAX_LOGS entries
-            if (newLogs.length > MAX_LOGS) {
-                return { logs: newLogs.slice(-MAX_LOGS) };
-            }
-            return { logs: newLogs };
-        });
-    },
-
-    setFilter: (levels: LogLevel[]) => set({ filter: levels }),
-    setSearchTerm: (term: string) => set({ searchTerm: term }),
-    setAutoScroll: (enabled: boolean) => set({ autoScroll: enabled }),
-
-    startListening: async () => {
-        // Web 模式下不支持 Tauri 事件监听，跳过
-        if (!isTauri()) return;
-
-        const { unlistenFn } = get();
-        if (unlistenFn) return; // Already listening
-
-        try {
-            const unlisten = await listen<LogEntry>('log-event', (event) => {
-                get().addLog(event.payload);
-            });
-            set({ unlistenFn: unlisten });
-        } catch (error) {
-            console.error('Failed to start listening for logs:', error);
-        }
-    },
-
-    stopListening: () => {
-        const { unlistenFn } = get();
-        if (unlistenFn) {
-            unlistenFn();
-            set({ unlistenFn: null });
-        }
-    },
-
     checkEnabled: async () => {
+        const revision = ++statusRevision;
         try {
-            let isEnabled: boolean;
-            if (isTauri()) {
-                isEnabled = await invoke<boolean>('is_debug_console_enabled');
-            } else {
-                isEnabled = await request<boolean>('is_debug_console_enabled');
-            }
-            set({ isEnabled });
-            if (isEnabled) {
-                await get().loadLogs();
-                if (isTauri()) {
-                    await get().startListening();
-                } else {
-                    get().startPolling();
-                }
-            }
+            const isEnabled = await request<boolean>('is_debug_console_enabled');
+            if (revision === statusRevision) set({ isEnabled });
         } catch (error) {
-            console.error('Failed to check debug console status:', error);
+            console.error('Failed to read debug console status', error);
+        }
+    },
+    clearLogs: async () => {
+        try {
+            await request('clear_debug_console_logs');
+            ++clearRevision;
+            set({ logs: [] });
+        } catch (error) {
+            console.error('Failed to clear debug console', error);
         }
     },
 }));
+
+// The backend owns the log buffer. Read it when a viewer appears and release
+// the live feed as soon as the last viewer closes, even during async setup.
+function startFeed() {
+    let active = true;
+    let off: UnlistenFn | undefined;
+    let timer: number | undefined;
+    const desktop = isTauri();
+    const refresh = async () => {
+        const revision = clearRevision;
+        const previous = useDebugConsole.getState().logs;
+        try {
+            const snapshot = await request<LogEntry[]>('get_debug_console_logs');
+            if (!active || revision !== clearRevision || !Array.isArray(snapshot)) return;
+            const incoming = useDebugConsole.getState().logs;
+            if (!desktop || previous === incoming) {
+                useDebugConsole.setState({ logs: snapshot.slice(-MAX_LOGS) });
+            } else {
+                // An event may arrive while fetching the initial snapshot.
+                const last = snapshot[snapshot.length - 1]?.id ?? -1;
+                const since = previous[previous.length - 1]?.id ?? -1;
+                const newer = incoming.filter(log => log.id > last && log.id > since);
+                useDebugConsole.setState({ logs: snapshot.concat(newer).slice(-MAX_LOGS) });
+            }
+        } catch (error) {
+            if (active) console.warn('Failed to read debug logs', error);
+        } finally {
+            if (active && !desktop) timer = window.setTimeout(refresh, 2000);
+        }
+    };
+    if (desktop) {
+        void listen<LogEntry>('log-event', ({ payload }) => {
+            if (active) useDebugConsole.setState(s => ({ logs: s.logs.concat(payload).slice(-MAX_LOGS) }));
+        })
+            .then(unlisten => {
+                if (!active) return unlisten();
+                off = unlisten;
+                void refresh();
+            })
+            .catch(error => {
+                if (active) {
+                    console.warn('Failed to subscribe to debug logs', error);
+                    void refresh();
+                }
+            });
+    } else {
+        void refresh();
+    }
+    return () => {
+        active = false;
+        if (timer !== undefined) clearTimeout(timer);
+        off?.();
+    };
+}
+
+let viewers = 0;
+let stopFeed: (() => void) | undefined;
+export function watchDebugLogs() {
+    if (++viewers === 1) stopFeed = startFeed();
+    return () => {
+        if (--viewers === 0) {
+            stopFeed?.();
+            stopFeed = undefined;
+        }
+    };
+}

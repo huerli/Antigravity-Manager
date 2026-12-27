@@ -889,6 +889,17 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             match event {
+                tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                    // Lightweight mode destroys the WebView without waiting for
+                    // React cleanup. Release its transfer before a new window
+                    // requests the same installer. Ordinary tray hides keep it.
+                    if let Some(transfer) = window
+                        .app_handle()
+                        .try_state::<modules::toolbox_update::UpdateTransfer>()
+                    {
+                        transfer.cancel();
+                    }
+                }
                 tauri::WindowEvent::Focused(focused) => {
                     if window.label() == "main" && *focused {
                         #[cfg(target_os = "macos")]

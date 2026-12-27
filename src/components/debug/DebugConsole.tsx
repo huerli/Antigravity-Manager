@@ -2,8 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Terminal, X, Trash2, Search, ArrowDownToLine, Pause, Play, Bug, Info, AlertTriangle, AlertOctagon } from 'lucide-react';
-import { useDebugConsole, LogEntry, LogLevel } from '../../stores/useDebugConsole';
+import { useDebugConsole, watchDebugLogs, LogEntry, LogLevel } from '../../stores/useDebugConsole';
 import { cn } from '../../utils/cn';
+import './embeddedConsole.css';
 
 const LEVEL_CONFIG: Record<LogLevel, { color: string, icon: React.ReactNode, label: string }> = {
     'ERROR': { color: 'text-red-500', icon: <AlertOctagon size={12} />, label: 'Error' },
@@ -23,18 +24,18 @@ const LogRow = React.memo(({ log }: { log: LogEntry }) => {
     return (
         <div className="border-b border-zinc-100 dark:border-white/5 hover:bg-zinc-50 dark:hover:bg-white/5 transition-colors">
             <div
-                className={cn("flex gap-2 px-2 py-1 items-start cursor-default text-[11px]", hasFields && "cursor-pointer")}
+                className={cn("debug-line flex gap-2 px-2 py-1 items-start cursor-default text-[11px]", hasFields && "cursor-pointer")}
                 onClick={() => hasFields && setExpanded(!expanded)}
             >
                 <span className="text-zinc-400 dark:text-zinc-500 shrink-0 select-none min-w-[85px]">{timeStr}</span>
-                <span className={cn("shrink-0 min-w-[50px] font-bold uppercase flex items-center gap-1", LEVEL_CONFIG[log.level as LogLevel].color)}>
+                <span data-level={log.level} className={cn("shrink-0 min-w-[50px] font-bold uppercase flex items-center gap-1", LEVEL_CONFIG[log.level as LogLevel].color)}>
                     {LEVEL_CONFIG[log.level as LogLevel].icon}
                     {log.level}
                 </span>
-                <span className="text-zinc-500 dark:text-zinc-400 shrink-0 min-w-[120px] max-w-[120px] truncate font-medium" title={log.target}>
+                <span className="debug-target text-zinc-500 dark:text-zinc-400 shrink-0 min-w-[120px] max-w-[120px] truncate font-medium" title={log.target}>
                     {log.target.split('::').slice(-2).join('::')}
                 </span>
-                <span className={cn("flex-1 break-words whitespace-pre-wrap font-medium",
+                <span className={cn("debug-message flex-1 break-words whitespace-pre-wrap font-medium",
                     // Adapt text color based on level slightly, or keep standard
                     "text-zinc-700 dark:text-zinc-300"
                 )}>
@@ -44,7 +45,7 @@ const LogRow = React.memo(({ log }: { log: LogEntry }) => {
 
             {expanded && hasFields && (
                 <div className="px-4 py-2 bg-zinc-50 dark:bg-black/20 text-zinc-600 dark:text-zinc-400 border-t border-zinc-100 dark:border-white/5 text-[11px]">
-                    <div className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                    <div className="debug-fields grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
                         {Object.entries(log.fields).map(([key, value]) => (
                             <React.Fragment key={key}>
                                 <span className="text-zinc-400 dark:text-zinc-500 text-right">{key}:</span>
@@ -69,16 +70,19 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
         filter, setFilter,
         searchTerm, setSearchTerm,
         autoScroll, setAutoScroll,
-        checkEnabled
+        checkEnabled, isEnabled
     } = useDebugConsole();
 
     const scrollRef = useRef<HTMLDivElement>(null);
     const [height, setHeight] = useState(320);
 
-    // Initial check
     useEffect(() => {
-        checkEnabled();
-    }, []);
+        if (!embedded) void checkEnabled();
+    }, [embedded, checkEnabled]);
+
+    useEffect(() => {
+        if (isEnabled && (embedded || isOpen)) return watchDebugLogs();
+    }, [embedded, isOpen, isEnabled]);
 
     // Auto scroll
     useEffect(() => {
@@ -87,23 +91,20 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
         }
     }, [logs, autoScroll, isOpen]);
 
-    // Handle resize
+    const drag = useRef<AbortController | null>(null);
+    useEffect(() => () => drag.current?.abort(), [isOpen]);
     const startResizing = (e: React.MouseEvent) => {
         e.preventDefault();
-        document.addEventListener('mousemove', handleMouseMove);
-        document.addEventListener('mouseup', stopResizing);
-    };
-
-    const handleMouseMove = (e: MouseEvent) => {
-        const newHeight = window.innerHeight - e.clientY;
-        if (newHeight > 100 && newHeight < window.innerHeight - 100) {
-            setHeight(newHeight);
-        }
-    };
-
-    const stopResizing = () => {
-        document.removeEventListener('mousemove', handleMouseMove);
-        document.removeEventListener('mouseup', stopResizing);
+        drag.current?.abort();
+        const controller = new AbortController();
+        drag.current = controller;
+        const options = { signal: controller.signal };
+        document.addEventListener('mousemove', event => {
+            const next = window.innerHeight - event.clientY;
+            if (next > 100 && next < window.innerHeight - 100) setHeight(next);
+        }, options);
+        document.addEventListener('mouseup', () => controller.abort(), options);
+        window.addEventListener('blur', () => controller.abort(), options);
     };
 
     const toggleLevel = (level: LogLevel) => {
@@ -146,7 +147,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                 "bg-white dark:bg-[#1e1e1e]",
                 "text-zinc-700 dark:text-zinc-300",
                 embedded
-                    ? "h-full w-full rounded-xl border border-zinc-200 dark:border-white/10 shadow-sm overflow-hidden"
+                    ? "debug-embedded w-full rounded-xl border border-zinc-200 dark:border-white/10 shadow-sm overflow-hidden"
                     : "fixed bottom-0 left-0 right-0 border-t border-zinc-200 dark:border-zinc-800 shadow-2xl z-[9999]"
             )}
             style={embedded ? undefined : { height }}
@@ -164,20 +165,21 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                 "flex items-center justify-between px-3 py-2 select-none border-b",
                 "bg-zinc-50 dark:bg-[#252526]",
                 "border-zinc-200 dark:border-black/20",
-                embedded && "rounded-t-xl"
+                embedded && "debug-toolbar rounded-t-xl"
             )}>
-                <div className="flex items-center gap-3">
-                    <span className="flex items-center gap-2 font-medium text-xs tracking-wide text-zinc-500 dark:text-zinc-400">
+                <div className={embedded ? 'contents' : 'flex items-center gap-3'}>
+                    <span className="debug-title flex items-center gap-2 font-medium text-xs tracking-wide text-zinc-500 dark:text-zinc-400">
                         <Terminal size={14} className="opacity-70" />
-                        CONSOLE
+                        {t('prefs.debug.title')}
                     </span>
-                    <div className="h-4 w-px bg-zinc-200 dark:bg-white/10 mx-1" />
+                    {!embedded && <div className="h-4 w-px bg-zinc-200 dark:bg-white/10 mx-1" />}
 
                     {/* Filter Toggles */}
-                    <div className="flex rounded-md p-0.5 border bg-white dark:bg-black/20 border-zinc-200 dark:border-white/5">
+                    <div className="debug-levels flex rounded-md p-0.5 border bg-white dark:bg-black/20 border-zinc-200 dark:border-white/5">
                         {(Object.keys(LEVEL_CONFIG) as LogLevel[]).map(level => (
                             <button
                                 key={level}
+                                aria-pressed={filter.includes(level)}
                                 onClick={() => toggleLevel(level)}
                                 className={cn(
                                     "px-2.5 py-0.5 text-[10px] uppercase font-bold rounded-[3px] transition-all",
@@ -192,13 +194,14 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                     </div>
 
                     {/* Search */}
-                    <div className="relative group ml-2">
+                    <div className="debug-search relative group ml-2">
                         <Search size={13} className="absolute left-2.5 top-1.5 text-zinc-400 dark:text-zinc-500 group-focus-within:text-zinc-600 dark:group-focus-within:text-zinc-300 transition-colors" />
                         <input
                             type="text"
                             value={searchTerm}
                             onChange={e => setSearchTerm(e.target.value)}
-                            placeholder="Filter logs..."
+                            aria-label={t('prefs.debug.filter')}
+                            placeholder={t('prefs.debug.filter')}
                             className={cn(
                                 "border border-transparent rounded-md pl-8 pr-3 py-1 text-xs w-40 focus:w-64 transition-all focus:outline-none placeholder:text-zinc-400",
                                 "bg-zinc-100 dark:bg-black/20",
@@ -210,7 +213,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                     </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="debug-actions flex items-center gap-1.5">
                     <button
                         onClick={() => setAutoScroll(!autoScroll)}
                         className={cn(
@@ -261,11 +264,11 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                     "[&::-webkit-scrollbar-thumb]:border-2",
                     "[&::-webkit-scrollbar-thumb]:border-white dark:[&::-webkit-scrollbar-thumb]:border-[#1e1e1e]",
                     "hover:[&::-webkit-scrollbar-thumb]:bg-zinc-400 dark:hover:[&::-webkit-scrollbar-thumb]:bg-[#4f4f4f]",
-                    embedded && "rounded-b-none"
+                    embedded && "debug-entries rounded-b-none"
                 )}
             >
                 {filteredLogs.length === 0 ? (
-                    <div className="flex flex-col items-center justify-center h-full select-none text-zinc-400 dark:text-zinc-600">
+                    <div className="debug-empty flex flex-col items-center justify-center h-full select-none text-zinc-400 dark:text-zinc-600">
                         <Terminal size={48} className="mb-4 opacity-20" />
                         <p className="text-sm font-medium opacity-50">{t('debug_console.no_logs', { defaultValue: 'No logs to display' })}</p>
                         <p className="text-xs mt-1 opacity-30">{t('debug_console.no_logs_hint', { defaultValue: 'Logs will appear here in real-time' })}</p>
@@ -281,9 +284,9 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
             <div className={cn(
                 "flex items-center justify-between px-3 py-1.5 border-t text-white text-[10px]",
                 "bg-[#007acc] border-[#007acc]", // Keep VS Code blue for brand recognition/consistency, or adapt? Let's keep blue for now as it looks good in both.
-                embedded && "rounded-b-lg"
+                embedded && "debug-status rounded-b-lg"
             )}>
-                <div className="flex items-center gap-4">
+                <div className="debug-counts flex items-center gap-4">
                     {/* Level stats */}
                     {(Object.keys(LEVEL_CONFIG) as LogLevel[]).map(level => {
                         const count = logs.filter(l => l.level === level).length;
@@ -298,6 +301,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                         return (
                             <span
                                 key={level}
+                                title={level}
                                 className="font-medium flex items-center gap-1.5 select-none opacity-90"
                             >
                                 {icon}
@@ -308,7 +312,7 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                 </div>
 
                 {/* Auto-scroll indicator & Status */}
-                <div className="flex items-center gap-3">
+                <div className="debug-live flex items-center gap-3">
                     {!autoScroll && (
                         <button
                             onClick={scrollToBottom}
@@ -319,8 +323,8 @@ const DebugConsole: React.FC<DebugConsoleProps> = ({ embedded = false }) => {
                         </button>
                     )}
                     <span className="opacity-80 flex items-center gap-1">
-                        <div className="w-1.5 h-1.5 rounded-full bg-white animate-pulse"></div>
-                        Live
+                        <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                        {t('prefs.debug.live')}
                     </span>
                 </div>
             </div>

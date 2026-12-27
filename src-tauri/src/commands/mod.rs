@@ -2,7 +2,6 @@ use crate::models::{Account, AppConfig, QuotaData};
 use crate::modules;
 use std::path::{Path, PathBuf};
 use tauri::{Emitter, Manager};
-use tauri_plugin_opener::OpenerExt;
 
 // 导出 proxy 命令
 pub mod proxy;
@@ -395,15 +394,19 @@ pub async fn delete_device_version(account_id: String, version_id: String) -> Re
 
 /// 打开设备存储目录
 #[tauri::command]
-pub async fn open_device_folder(app: tauri::AppHandle) -> Result<(), String> {
-    let dir = modules::device::get_storage_dir()?;
-    let dir_str = dir
-        .to_str()
-        .ok_or("无法解析存储目录路径为字符串")?
-        .to_string();
-    app.opener()
-        .open_path(dir_str, None::<&str>)
-        .map_err(|e| format!("打开目录失败: {}", e))
+pub async fn open_device_folder() -> Result<(), String> {
+    open_directory(modules::device::get_storage_dir()?).await
+}
+
+async fn open_directory(path: PathBuf) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let path = std::path::absolute(path).map_err(|err| err.to_string())?;
+        let url = tauri::Url::from_directory_path(path).map_err(|_| "Invalid directory path")?;
+        launch_system_uri(url).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|err| err.to_string())
 }
 
 /// 加载配置
@@ -618,7 +621,10 @@ pub async fn open_account_link(url: tauri::Url) -> Result<(), String> {
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return Err("Invalid account URL".into());
     }
+    launch_system_uri(url).await
+}
 
+async fn launch_system_uri(url: tauri::Url) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         use gtk::gio::{AppInfo, AppLaunchContext};
@@ -890,35 +896,7 @@ pub async fn get_antigravity_cache_paths() -> Result<Vec<String>, String> {
 /// 打开数据目录
 #[tauri::command]
 pub async fn open_data_folder() -> Result<(), String> {
-    let path = modules::account::get_data_dir()?;
-
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        use crate::utils::command::CommandExtWrapper;
-        std::process::Command::new("explorer")
-            .creation_flags_windows()
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(path)
-            .spawn()
-            .map_err(|e| format!("打开文件夹失败: {}", e))?;
-    }
-
-    Ok(())
+    open_directory(modules::account::get_data_dir()?).await
 }
 
 /// 获取数据目录绝对路径

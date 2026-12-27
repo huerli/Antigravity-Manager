@@ -1,5 +1,27 @@
 declare module '../../../shared/toolbox-updater/ui/toolbox-updater-dialog.css';
 declare module '../../../shared/toolbox-updater/ui/toolbox-updater-dialog.js';
+declare module '../../../shared/toolbox-updater/ui/toolbox-updater-dialog.compact.css';
+declare module '../../../shared/toolbox-updater/ui/toolbox-updater-dialog.compact.js';
+
+export type UpdateStatus =
+  | 'idle' | 'checking' | 'up-to-date' | 'no_release' | 'available'
+  | 'downloading' | 'ready' | 'installing' | 'installed' | 'service-pending' | 'error';
+
+interface DownloadProgress {
+  phase: string;
+  percent: number;
+}
+
+export interface UpdateState {
+  status: UpdateStatus;
+  currentVersion: string;
+  latestVersion: string;
+  installerPath: string;
+  progress: DownloadProgress | null;
+  supported: boolean;
+  cancelling: boolean;
+  error: string;
+}
 
 export interface ToolboxUpdaterCheckResult {
   status?: string;
@@ -30,11 +52,15 @@ export interface ToolboxUpdaterDialogInstance {
   close: () => boolean;
   check: () => Promise<void>;
   applyExternalState: (raw: Record<string, unknown>) => void;
-  getState: () => Record<string, unknown>;
+  getState: () => UpdateState;
   destroy: () => void;
 }
 
 export interface ToolboxUpdaterDialogOptions {
+  language?: () => 'zh' | 'en';
+  paused?: () => boolean;
+  onStateChange?: (state: UpdateState) => void;
+  onProgress?: (progress: DownloadProgress | null) => void;
   appName?: string;
   trigger?: HTMLButtonElement | null;
   currentVersion?: string;
@@ -63,6 +89,9 @@ declare global {
   interface Window {
     ToolboxUpdaterDialog?: {
       create: (options: ToolboxUpdaterDialogOptions) => ToolboxUpdaterDialogInstance;
+      createCompact: (options: ToolboxUpdaterDialogOptions) => ToolboxUpdaterDialogInstance & {
+        refreshPresentation: () => void;
+      };
     };
   }
 }

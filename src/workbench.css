@@ -1219,10 +1219,50 @@
     min-height: 48px;
 }
 
-.ag-shell .ag-sidebar .tbu-update-entry:not([hidden]) {
-    white-space: normal;
-    padding: 5px;
-    overflow-wrap: anywhere;
+.ag-shell button.ag-update-badge {
+    position: relative;
+    flex: none;
+    gap: 3px;
+    padding: 0 8px 0 6px;
+    height: 23px;
+    min-height: 0;
+    border-radius: 999px;
+    border-color: color-mix(in srgb, currentColor 22%, transparent);
+    color: var(--seltext);
+    background: var(--sel);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+}
+.ag-shell button.ag-update-badge::after {
+    content: '';
+    position: absolute;
+    inset: -6px 0;
+}
+.ag-shell button.ag-update-badge:hover:not(:disabled) {
+    box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 12%, transparent);
+    border-color: currentColor;
+}
+.ag-update-badge i {
+    width: 6px;
+    height: 6px;
+    background: currentColor;
+    border-radius: 50%;
+    margin: 0 3px;
+}
+.ag-shell button.ag-update-badge[data-status='ready'] {
+    color: var(--good);
+    background: color-mix(in srgb, var(--ok) 12%, var(--paper));
+}
+.ag-shell button.ag-update-badge[data-status='error'] {
+    color: var(--bad);
+    background: color-mix(in srgb, var(--bad) 12%, var(--paper));
+}
+.ag-shell button.ag-update-side {
+    margin: 9px auto 0;
+}
+.ag-shell[data-narrow='yes'] .ag-update-side span {
+    display: none;
 }
 .ag-shell .ag-ui [hidden] {
     display: none !important;

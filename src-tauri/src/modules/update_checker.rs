@@ -36,6 +36,9 @@ pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
+    /// Keep "no_release" distinct from "up-to-date" for browser clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     pub download_url: String, // previously release_url
     pub release_notes: String,
     pub published_at: String,
@@ -181,9 +184,7 @@ pub fn get_upstream_proxy_url() -> Option<String> {
     None
 }
 
-/// Check for updates with improved strategy:
-/// 1. Check updater.json based on selected channel (Stable vs Beta)
-/// 2. Fallback to GitHub API (Release or Pre-release)
+/// Check the shared release feed, retaining the legacy channel preference.
 pub async fn check_for_updates() -> Result<UpdateInfo, String> {
     let settings = load_update_settings().unwrap_or_default();
     check_for_updates_with_channel(settings.update_channel).await
@@ -198,8 +199,12 @@ pub async fn check_for_updates_with_channel(channel: UpdateChannel) -> Result<Up
 }
 
 async fn check_for_updates_internal(_channel: UpdateChannel) -> Result<UpdateInfo, String> {
-    let raw = crate::modules::toolbox_update::check_for_version(CURRENT_VERSION.to_string()).await?;
-    let status = raw.get("status").and_then(|v| v.as_str()).unwrap_or("up-to-date");
+    let raw =
+        crate::modules::toolbox_update::check_for_version(CURRENT_VERSION.to_string()).await?;
+    let status = raw
+        .get("status")
+        .and_then(|v| v.as_str())
+        .ok_or("更新服务未返回检查结果")?;
     let latest_version = raw
         .get("latest_version")
         .and_then(|v| v.as_str())
@@ -227,13 +232,18 @@ async fn check_for_updates_internal(_channel: UpdateChannel) -> Result<UpdateInf
         current_version: CURRENT_VERSION.to_string(),
         latest_version,
         has_update: status == "available",
+        status: Some(status.to_string()),
         download_url,
         release_notes,
         published_at,
         source: Some("ToolBox Release Server".to_string()),
         proxy_url: None,
         channel: Some(UpdateChannel::Stable),
-        updater_json_url: Some(crate::modules::toolbox_update::CONFIG.release_api.to_string()),
+        updater_json_url: Some(
+            crate::modules::toolbox_update::CONFIG
+                .release_api
+                .to_string(),
+        ),
     })
 }
 
@@ -343,6 +353,7 @@ async fn check_updater_json_channel(channel: UpdateChannel) -> Result<UpdateInfo
         current_version,
         latest_version,
         has_update,
+        status: None,
         download_url,
         release_notes: updater_info
             .notes
@@ -461,6 +472,7 @@ async fn check_github_api_channel(channel: UpdateChannel) -> Result<UpdateInfo, 
         current_version,
         latest_version,
         has_update,
+        status: None,
         download_url: release.html_url,
         release_notes: release.body.unwrap_or_default(),
         published_at: release
@@ -532,6 +544,7 @@ async fn check_static_url(url: &str, source_name: &str) -> Result<UpdateInfo, St
         current_version,
         latest_version,
         has_update,
+        status: None,
         download_url,
         release_notes,
         published_at: Utc::now().to_rfc3339(), // Approximate time
@@ -608,7 +621,7 @@ pub fn should_check_for_updates_with_silent(settings: &UpdateSettings, silent_mo
         .unwrap()
         .as_secs();
 
-    let elapsed_hours = (now - settings.last_check_time) / 3600;
+    let elapsed_hours = now.saturating_sub(settings.last_check_time) / 3600;
     let interval = if settings.check_interval_hours > 0 {
         settings.check_interval_hours
     } else {

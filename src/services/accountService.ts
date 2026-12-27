@@ -154,17 +154,14 @@ export async function toggleProxyStatus(accountId: string, enable: boolean, reas
 
 // 设备指纹相关
 export interface DeviceProfilesResponse {
-    current_storage?: DeviceProfile;
+    current_storage?: DeviceProfile | null;
+    bound_profile?: DeviceProfile | null;
     history?: DeviceProfileVersion[];
-    baseline?: DeviceProfile;
+    baseline?: DeviceProfile | null;
 }
 
 export async function getDeviceProfiles(accountId: string): Promise<DeviceProfilesResponse> {
     return await invoke('get_device_profiles', { accountId });
-}
-
-export async function restoreOriginalDevice(): Promise<string> {
-    return await invoke('restore_original_device');
 }
 
 export async function restoreDeviceVersion(accountId: string, versionId: string): Promise<DeviceProfile> {

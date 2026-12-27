@@ -23,14 +23,16 @@ function BackgroundTaskRunner() {
         const isFirstMount = !hasMountedRef.current;
         hasMountedRef.current = true;
 
-        if (auto_refresh && !prevAutoRefreshRef.current && !isFirstMount) {
+        // Enabling quota protection can also turn this preference on while
+        // background work is paused. Remember it without starting a refresh.
+        if (auto_refresh && !config.silent_mode && !prevAutoRefreshRef.current && !isFirstMount) {
             console.log('[BackgroundTask] Auto-refresh manually toggled on, executing once...');
             refreshAllQuotas().catch((err) => {
                 console.error('[BackgroundTask] Manual toggle quota refresh failed:', err);
             });
         }
         prevAutoRefreshRef.current = auto_refresh;
-    }, [config?.auto_refresh]);
+    }, [config?.auto_refresh, config?.silent_mode, refreshAllQuotas]);
 
     // Render nothing
     return null;
