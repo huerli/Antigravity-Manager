@@ -682,6 +682,11 @@ pub fn run() {
     );
 
     tauri::Builder::default()
+        // Lightweight mode can rebuild the dashboard WebView within the same app run.
+        .append_invoke_initialization_script(format!(
+            "\nwindow.__AG_APP_RUN__ = '{}';",
+            uuid::Uuid::new_v4()
+        ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())

@@ -217,7 +217,7 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                     {order.sort.field === 'reset' && (
                         <RecoveryStamp next={order.recoveries.get(id)} now={order.now} />
                     )}
-                    {priority && <PriorityStamp priority={priority} now={order.now} />}
+                    {priority && <PriorityStamp gemini={row.Gemini} now={order.now} />}
                     {inspecting && (selected.pinned || current) && (
                         <span className="ag-cycle-badge">
                             {selected.pinned ? <Pin size={12} /> : <Check size={12} />}

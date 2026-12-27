@@ -10,8 +10,23 @@
     top: 0;
     isolation: isolate;
 }
+.ag-shell .ag-opener {
+    isolation: isolate;
+}
 .ag-shell .ag-opener button {
+    position: relative;
     gap: 5px;
+    transition: none;
+}
+.ag-shell .ag-seg.ag-opener button[aria-pressed='true'] {
+    background: transparent;
+    box-shadow: none;
+}
+.ag-shell .ag-client-marker {
+    background: var(--paper);
+    box-shadow:
+        0 1px 4px #1420451c,
+        0 0 0 1px #60648c10;
 }
 .ag-shell .ag-choice-grid {
     display: grid;
@@ -523,11 +538,14 @@
     box-shadow: none;
 }
 .ag-shell .ag-sort-marker {
+    background: var(--action);
+}
+.ag-shell .ag-client-marker,
+.ag-shell .ag-sort-marker {
     position: absolute;
     inset: 0;
     z-index: -1;
     border-radius: inherit;
-    background: var(--action);
     transform-origin: left center;
     pointer-events: none;
 }
@@ -535,6 +553,9 @@
     transform: rotate(180deg);
 }
 @media (prefers-reduced-motion: no-preference) {
+    .ag-shell .ag-opener button {
+        transition: color 150ms;
+    }
     .ag-shell .ag-sort-arrow {
         transition: transform 180ms ease;
     }
@@ -615,8 +636,9 @@
 .ag-shell .ag-priority > span:first-child time {
     color: var(--blue);
 }
-.ag-shell .ag-card-top .ag-priority.ag-red {
-    color: var(--bad);
+.ag-shell .ag-priority > span > span {
+    font-size: 12px;
+    font-weight: 500;
 }
 .ag-shell .ag-inspecting .ag-priority {
     visibility: hidden;

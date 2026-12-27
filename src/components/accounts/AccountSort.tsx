@@ -1,39 +1,29 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUp, ArrowUpDown, Clock3, Sparkles } from 'lucide-react';
 import { formatQuotaTime } from '../../utils/format';
 import { models, quotaWindows, type QuotaWindow, type Row } from '../../utils/accountOverview';
 import type { ClientTarget } from '../../utils/dashboardGreeting';
+import { dashboardView, rememberView, sortFields, type Sort } from './dashboardView';
+import { useSegmentMotion } from './useSegmentMotion';
 
-const fields = ['default', 'reset', '5h', 'weekly', 'priority'] as const;
-type Field = (typeof fields)[number];
-type Sort = { field: Field; ascending: boolean };
+type Field = Sort['field'];
 type Recovery = { time: number; period: QuotaWindow };
-const preference = 'dashboard_gemini_sort';
 const weeklyPriorityWindow = 2 * 60 * 60_000;
 
 function reversible(field: Field) {
     return field !== 'default' && field !== 'priority';
 }
 
-type Priority =
-    | { group: 0; weekly: number; short: number }
-    | { group: 1; reason: 'priorityUnknown' | 'cycleDue' | 'priorityNoTime'; period: QuotaWindow }
-    | { group: 2; reason: 'priorityEmpty'; period: QuotaWindow }
-    | { group: 3; reason: 'priorityAbnormal' };
+type Priority = { group: 0; weekly: number; short: number } | { group: 1 | 2 | 3 };
 
 function usagePriority({ abnormal, Gemini }: Row, now: number): Priority {
-    if (abnormal) return { group: 3, reason: 'priorityAbnormal' };
+    if (abnormal) return { group: 3 };
     const { '5h': short, weekly } = Gemini;
-    if (short?.percentage === 0 || weekly?.percentage === 0)
-        return { group: 2, reason: 'priorityEmpty', period: short?.percentage === 0 ? '5h' : 'weekly' };
-    if (!short || !weekly)
-        return { group: 1, reason: 'priorityUnknown', period: !short ? '5h' : 'weekly' };
-    if (!short.resetTime || !weekly.resetTime)
-        return { group: 1, reason: 'priorityNoTime', period: !short.resetTime ? '5h' : 'weekly' };
+    if (short?.percentage === 0 || weekly?.percentage === 0) return { group: 2 };
     // A passed deadline does not guarantee that the server has replenished the quota.
-    if (short.resetTime <= now || weekly.resetTime <= now)
-        return { group: 1, reason: 'cycleDue', period: short.resetTime <= now ? '5h' : 'weekly' };
+    if (!short?.resetTime || !weekly?.resetTime || short.resetTime <= now || weekly.resetTime <= now)
+        return { group: 1 };
     return { group: 0, weekly: weekly.resetTime, short: short.resetTime };
 }
 
@@ -42,18 +32,6 @@ function comparePriority(a: Priority, b: Priority, cutoff: number) {
     // Only the sort keys share a deadline. The card still shows each actual reset.
     const weekly = Math.max(cutoff, a.weekly) - Math.max(cutoff, b.weekly);
     return weekly || a.short - b.short;
-}
-
-function initialSort(): Sort {
-    try {
-        const [key, direction] = (localStorage.getItem(preference) ?? '').split('.');
-        const field = fields.find((k) => k === key);
-        if (field && (direction === 'asc' || direction === 'desc'))
-            return { field, ascending: !reversible(field) || direction === 'asc' };
-    } catch {
-        /* Storage may be unavailable in a private browser. */
-    }
-    return { field: 'default', ascending: true };
 }
 
 function nextRecovery(row: Row, now: number): Recovery | undefined {
@@ -71,7 +49,7 @@ export function useAccountSort(
     currentId: string | undefined,
     busy: boolean,
 ) {
-    const [sort, setSort] = useState(initialSort);
+    const [sort, setSort] = useState(dashboardView.sort);
     const [anchor, setAnchor] = useState<{ client: ClientTarget; id?: string }>();
     const [tick, setTick] = useState(0);
     const { field, ascending } = sort;
@@ -143,60 +121,17 @@ export function useAccountSort(
     function choose(key: Field) {
         if (field === key && !reversible(key)) return;
         const direction = field === key ? !ascending : !reversible(key) || key === 'reset';
-        setSort({ field: key, ascending: direction });
-        try {
-            localStorage.setItem(preference, key + (direction ? '.asc' : '.desc'));
-        } catch {
-            /* In-memory order still works. */
-        }
+        const next = { field: key, ascending: direction };
+        rememberView({ sort: next });
+        setSort(next);
     }
     return { ordered, recoveries, priorities, now, sort, choose };
 }
 
-// Capture the current visual positions before React moves the keyed cards. Taking
-// this snapshot on user input also avoids animating searches and background refreshes.
 export function useSortMotion(panel: RefObject<HTMLElement | null>, sort: Sort) {
-    const before = useRef<{
-        marker?: DOMRect;
-        cards: Map<Element, DOMRect>;
-    } | null>(null);
-    useLayoutEffect(() => {
-        const from = before.current;
-        before.current = null;
-        if (!from || !panel.current) return;
-        const animations = new Set<Animation>();
-        function move(el: Element, start: DOMRect, duration: number) {
-            const end = el.getBoundingClientRect();
-            if (!start.width || !end.width) return;
-            const x = start.left - end.left;
-            const y = start.top - end.top;
-            const scale = start.width / end.width;
-            if (!x && !y && scale === 1) return;
-            const animation = el.animate(
-                [{ transform: `translate(${x}px, ${y}px) scaleX(${scale})` }, { transform: 'none' }],
-                { duration, easing: 'cubic-bezier(.22, 1, .36, 1)' },
-            );
-            animations.add(animation);
-            animation.onfinish = () => animations.delete(animation);
-        }
-        const marker = panel.current.querySelector('.ag-sort-marker');
-        if (marker && from.marker) move(marker, from.marker, 220);
-        for (const [card, rect] of from.cards) {
-            if (card.isConnected) move(card, rect, 280);
-        }
-        return () => animations.forEach((animation) => animation.cancel());
-    }, [panel, sort]);
-
+    const capture = useSegmentMotion(panel, sort, '.ag-sort-marker', '.ag-choice-cell');
     return (key: Field) => {
-        const root = panel.current;
-        if (!root || (key === sort.field && !reversible(key))) return;
-        if (window.matchMedia('(prefers-reduced-motion: reduce)').matches || !Element.prototype.animate)
-            return;
-        const cards = new Map<Element, DOMRect>();
-        for (const card of root.querySelectorAll('.ag-choice-cell')) {
-            cards.set(card, card.getBoundingClientRect());
-        }
-        before.current = { cards, marker: root.querySelector('.ag-sort-marker')?.getBoundingClientRect() };
+        if (key !== sort.field || reversible(key)) capture();
     };
 }
 
@@ -239,7 +174,7 @@ export function AccountSort({
                     {t('grid.sort')}
                 </span>
                 <div className="ag-seg">
-                    {fields.map((key) => (
+                    {sortFields.map((key) => (
                         <button
                             key={key}
                             data-sort={key}
@@ -264,7 +199,7 @@ export function AccountSort({
                     disabled={disabled}
                     onChange={(e) => onChange(e.target.value as Field)}
                 >
-                    {fields.map((key) => (
+                    {sortFields.map((key) => (
                         <option value={key} key={key}>
                             {key === 'default' ? t('grid.defaultSort') : 'Gemini ' + names[key]}
                         </option>
@@ -285,17 +220,16 @@ export function AccountSort({
     );
 }
 
-export function PriorityStamp({ priority, now }: { priority: Priority; now: number }) {
+export function PriorityStamp({ gemini, now }: { gemini: Row['Gemini']; now: number }) {
     const { t, i18n } = useTranslation();
-    if (priority.group !== 0) {
-        const period = priority.group === 3 ? '' : priority.period === 'weekly' ? '7d' : '5h';
-        return (
-            <span className={'ag-priority' + (priority.group > 1 ? ' ag-red' : '')}>
-                {period} {t(`grid.${priority.reason}`)}
-            </span>
-        );
-    }
-    function countdown(label: string, end: number) {
+    function countdown(label: string, end?: number) {
+        if (!end || end <= now)
+            return (
+                <span>
+                    {label}
+                    <span>{end ? t('grid.cycleDue') : '—'}</span>
+                </span>
+            );
         const minutes = Math.ceil((end - now) / 60_000);
         const days = Math.floor(minutes / 1440);
         const hours = Math.floor(minutes / 60) % 24;
@@ -316,8 +250,8 @@ export function PriorityStamp({ priority, now }: { priority: Priority; now: numb
     }
     return (
         <span className="ag-priority">
-            {countdown('7d', priority.weekly)}
-            {countdown('5h', priority.short)}
+            {countdown('7d', gemini.weekly?.resetTime)}
+            {countdown('5h', gemini['5h']?.resetTime)}
         </span>
     );
 }

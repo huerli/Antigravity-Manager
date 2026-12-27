@@ -14,12 +14,7 @@ import {
 } from 'lucide-react';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { describeAccount, type Row } from '../../utils/accountOverview';
-import {
-    CLIENT_ORDER,
-    resolveActiveClientAccount,
-    resolveInitialClientTarget,
-    type ClientTarget,
-} from '../../utils/dashboardGreeting';
+import { CLIENT_ORDER, resolveActiveClientAccount, type ClientTarget } from '../../utils/dashboardGreeting';
 import { isTauri } from '../../utils/env';
 import { Dialog } from '../layout/Workbench';
 import { UpdateBadge } from '../UpdateNotification';
@@ -28,13 +23,14 @@ import AddAccountDialog from './AddAccountDialog';
 import AccountTransfer from './AccountTransfer';
 import AccountDetailsDialog from './AccountDetailsDialog';
 import DeviceFingerprintDialog from './DeviceFingerprintDialog';
+import { dashboardView, rememberView } from './dashboardView';
+import { useSegmentMotion } from './useSegmentMotion';
 
 type Selection = { action: 'add' | 'warmup' } | { action: 'quota' | 'device' | 'label'; id: string };
 type Filter = 'all' | 'ok' | 'abnormal';
 type Failure = { id: string; message: string };
 
 const icons = { classic: Laptop, ide: CodeXml, agy: Terminal, acp: Blocks };
-let lastClient: ClientTarget | undefined;
 
 export function useWorkspace() {
     const { t, i18n } = useTranslation();
@@ -50,7 +46,7 @@ export function useWorkspace() {
         fetchCurrentAccount,
     } = store;
     const panel = useRef<HTMLElement>(null);
-    const [choice, setChoice] = useState<ClientTarget | undefined>(lastClient);
+    const [choice, setChoice] = useState(dashboardView.client);
     const [selection, setSelection] = useState<Selection>();
     const [failures, setFailures] = useState<Partial<Record<ClientTarget, Failure>>>({});
     const [refreshing, setRefreshing] = useState(false);
@@ -62,7 +58,8 @@ export function useWorkspace() {
     const rows = useMemo(() => accounts.map(describeAccount), [accounts]);
     const pool = useMemo(() => rows.filter((r) => !r.abnormal), [rows]);
     const names = { classic: t('wb.classic'), ide: 'IDE', agy: 'CLI', acp: t('wb.plugin') };
-    const target = switching?.client ?? choice ?? resolveInitialClientTarget(activeClients);
+    const target = switching?.client ?? choice;
+    const captureClient = useSegmentMotion(panel, target, '.ag-client-marker');
     const active = (client: ClientTarget) =>
         resolveActiveClientAccount(client, accounts, activeClients, currentAccount);
     const currentId = active(target)?.id;
@@ -102,7 +99,8 @@ export function useWorkspace() {
     }
     function selectClient(client: ClientTarget) {
         if (marked || switching) return;
-        lastClient = client;
+        if (client !== target) captureClient();
+        rememberView({ client });
         setChoice(client);
         changeFilters('all', '', '');
     }
@@ -118,8 +116,6 @@ export function useWorkspace() {
             return;
         }
         if (r.abnormal || id === currentId || useAccountStore.getState().switching) return;
-        lastClient = target;
-        setChoice(target);
         setFailures((prev) => ({ ...prev, [target]: undefined }));
         try {
             await store.switchAccount(id, target);
@@ -230,6 +226,7 @@ export function useWorkspace() {
                         disabled={!!marked || !!switching}
                         onClick={() => selectClient(client)}
                     >
+                        {target === client && <span aria-hidden="true" className="ag-client-marker" />}
                         <Icon size={14} />
                         {names[client]}
                     </button>
