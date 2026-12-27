@@ -2435,9 +2435,20 @@ pub fn is_model_compatible(cached: &str, target: &str) -> bool {
 pub fn resolve_official_fingerprint(
     token: Option<&crate::proxy::token_manager::ProxyToken>,
 ) -> (&'static str, &'static str) {
-    let is_enterprise = token
-        .map(|t| !t.email.ends_with("@gmail.com") && !t.email.ends_with("@googlemail.com"))
-        .unwrap_or(false);
+    resolve_official_fingerprint_for_account(token, None)
+}
+
+/// 当 `token` 不可用时（如后台预热/封禁探针），回退到账号邮箱推导同一套官方指纹，
+/// 避免同一账号在正常请求与后台探针之间出现 `userAgent` 漂移。
+pub fn resolve_official_fingerprint_for_account(
+    token: Option<&crate::proxy::token_manager::ProxyToken>,
+    email: Option<&str>,
+) -> (&'static str, &'static str) {
+    let is_enterprise = match token {
+        Some(t) => !crate::modules::credential_contract::is_consumer_email(&t.email),
+        None => email
+            .is_some_and(|email| !crate::modules::credential_contract::is_consumer_email(email)),
+    };
     if is_enterprise {
         ("jetski", "JETSKI")
     } else {

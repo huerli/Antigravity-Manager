@@ -361,6 +361,10 @@ pub async fn run_headless_server(
     modules::auto_refresh::start_auto_refresh(None, proxy_state.clone());
     info!("Background auto-refresh scheduler started in headless mode.");
 
+    // Start background pedal mode auto-recovery watcher in headless mode
+    modules::pedal_mode::start_pedal_recovery_watcher(None, proxy_state.clone());
+    info!("Background pedal mode auto-recovery watcher started in headless mode.");
+
     // 账号在 internal_start_proxy_service 中已完成加载，异步刷新一次全量配额
     modules::startup_refresh::spawn_startup_quota_refresh(None, proxy_state.clone());
 
@@ -766,7 +770,6 @@ pub fn run() {
                 });
             }
 
-
             let runtime_flags = app.state::<AppRuntimeFlags>();
             if runtime_flags.tray_enabled {
                 modules::tray::create_tray(app.handle())?;
@@ -846,6 +849,10 @@ pub fn run() {
             // Start background auto-refresh scheduler (Fixes #3958)
             modules::auto_refresh::start_auto_refresh(Some(app.handle().clone()), scheduler_state.inner().clone());
             info!("Background auto-refresh scheduler initialized.");
+
+            // Start background pedal mode auto-recovery watcher (keeps recovery working when main WebView is destroyed in lightweight mode)
+            modules::pedal_mode::start_pedal_recovery_watcher(Some(app.handle().clone()), scheduler_state.inner().clone());
+            info!("Background pedal mode auto-recovery watcher initialized.");
 
             // [PHASE 1] 已整合至 Axum 端口 (8045)，不再单独启动 19527 端口
             info!("Management API integrated into main proxy server (port 8045)");
@@ -960,6 +967,7 @@ pub fn run() {
             agy::agy_dispatch,
             // Account management commands
             commands::list_accounts,
+            commands::list_unreadable_accounts,
             commands::add_account,
             commands::batch_import_accounts,
             commands::delete_accounts,
@@ -998,6 +1006,8 @@ pub fn run() {
             commands::open_data_folder,
             commands::get_data_dir_path,
             commands::get_internal_error_log_path,
+            commands::get_debug_file_usage,
+            commands::clear_debug_files,
             commands::get_internal_error_log_disk_size,
             commands::set_data_dir,
             commands::migrate_data_dir,

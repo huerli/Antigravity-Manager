@@ -1,5 +1,42 @@
 use serde::{Deserialize, Serialize};
 
+/// Parse quota reset timestamps from upstream/legacy quota snapshots to UTC seconds.
+pub fn parse_reset_timestamp(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return Some(dt.timestamp());
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(num) = trimmed.parse::<i64>() {
+            return Some(if trimmed.len() <= 10 { num } else { num / 1000 });
+        }
+    }
+    for fmt in [
+        "%Y/%m/%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y/%m/%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt.timestamp());
+        }
+    }
+    for fmt in [
+        "%Y/%m/%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(ndt.and_utc().timestamp());
+        }
+    }
+    None
+}
+
 /// 单个配额桶 (对应 retrieveUserQuotaSummary 里的一个 bucket)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuotaBucket {
@@ -230,7 +267,7 @@ pub struct QuotaData {
     /// 禁止访问的原因 (403 详细信息)
     #[serde(default)]
     pub forbidden_reason: Option<String>,
-    /// 订阅等级 (FREE/PLUS/PRO/ULTRA/ENTERPRISE)
+    /// 订阅等级 (FREE/PLUS/PRO/ULTRA/ENTERPRISE 或 Workspace 标签)
     #[serde(default)]
     pub subscription_tier: Option<String>,
     /// 原始未归一化的订阅等级代码 (如 "GCP_GE_PAYGO_TIER", "g1-pro-tier")
@@ -262,12 +299,24 @@ impl QuotaData {
         self.models.push(model);
     }
 
-    /// 确保当前配额具备有效的订阅等级 (ULTRA/PRO/PLUS/FREE/ENTERPRISE)
+    /// 保留权威 Workspace 标签，校验其余订阅等级。
     ///
     /// 只做「归一化 + 校验」：已有合法值就保留，无法识别的值置空，
     /// 等待下一次 `loadCodeAssist` 用上游权威值回填。
     /// **绝不使用模型列表做推断**（见 `resolve_subscription_tier` 的说明）。
     pub fn ensure_subscription_tier(&mut self) {
+        if let Some(label) = self
+            .raw_tier
+            .as_deref()
+            .or(self.subscription_tier.as_deref())
+            .and_then(workspace_subscription_tier)
+        {
+            if self.raw_tier.is_none() {
+                self.raw_tier = self.subscription_tier.clone();
+            }
+            self.subscription_tier = Some(label);
+            return;
+        }
         let normalized = match self.subscription_tier.as_deref() {
             Some(raw) => {
                 let n = normalize_subscription_tier(raw);
@@ -291,12 +340,25 @@ impl QuotaData {
     }
 }
 
+pub fn workspace_subscription_tier(tier: &str) -> Option<String> {
+    let lower = tier.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("ws-")?;
+    let rest = rest.strip_suffix("-tier").unwrap_or(rest);
+    let rest = rest.strip_prefix("gemini-").unwrap_or(rest);
+    let label = rest.replace(['-', '_'], " ").trim().to_ascii_uppercase();
+    Some(if label.is_empty() {
+        "ENTERPRISE".to_string()
+    } else {
+        label
+    })
+}
+
 /// 是否为已知等级之一 (ULTRA | PRO | PLUS | FREE | ENTERPRISE)
 pub fn is_known_tier(tier: &str) -> bool {
     matches!(tier, "ULTRA" | "PRO" | "PLUS" | "FREE" | "ENTERPRISE")
 }
 
-/// 订阅等级标准化：统一规范为 "ULTRA" | "PRO" | "PLUS" | "FREE" | "ENTERPRISE"
+/// 订阅等级标准化：个人/GCP 档位保留标准分类，ws-* 返回准确的 Workspace 标签。
 ///
 /// 输入应优先是 `loadCodeAssist` 返回的 `UserTier.id`（稳定标识），实测取值：
 ///   - `"free-tier"`     → 免费档（其 `name` 是自由文本 `"Antigravity Starter Quota"`）
@@ -311,6 +373,9 @@ pub fn is_known_tier(tier: &str) -> bool {
 ///
 /// 未识别时**原样返回**，由调用方决定如何处理，不做猜测。
 pub fn normalize_subscription_tier(tier: &str) -> String {
+    if let Some(label) = workspace_subscription_tier(tier) {
+        return label;
+    }
     let lower = tier.trim().to_lowercase();
     if lower.is_empty() {
         return String::new();
@@ -362,6 +427,10 @@ pub fn normalize_subscription_tier(tier: &str) -> String {
 /// 现在：能识别就返回识别结果；识别不了就返回 "FREE"，等待上游回填。
 pub fn resolve_subscription_tier(raw_tier: Option<&str>) -> String {
     if let Some(tier) = raw_tier {
+        // Workspace display labels must not change the routing tier class.
+        if workspace_subscription_tier(tier).is_some() {
+            return "ENTERPRISE".to_string();
+        }
         let normalized = normalize_subscription_tier(tier);
         if is_known_tier(&normalized) {
             return normalized;
@@ -375,7 +444,7 @@ pub fn resolve_subscription_tier(raw_tier: Option<&str>) -> String {
 /// 未知等级按 FREE 处理，避免出现「未识别等级排在 FREE 之后」的隐藏档位 ——
 /// 那会导致同一个账号在 UI 上显示 FREE、在调度器里却比 FREE 更靠后。
 pub fn tier_priority(tier: Option<&str>) -> u8 {
-    match normalize_subscription_tier(tier.unwrap_or("")).as_str() {
+    match resolve_subscription_tier(tier).as_str() {
         "ULTRA" => 0,
         "PRO" | "ENTERPRISE" => 1,
         "PLUS" => 2,

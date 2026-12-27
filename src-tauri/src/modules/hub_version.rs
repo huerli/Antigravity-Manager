@@ -408,46 +408,55 @@ pub fn extract_cl_from_binary(path: &std::path::Path) -> Option<String> {
     None
 }
 
-/// 尝试从本地已安装的 Antigravity 客户端探测 Hub 语言服务路径
-fn find_local_language_server_path() -> Option<std::path::PathBuf> {
-    if let Some(exe_path) = crate::modules::process::get_antigravity_executable_path(None) {
-        let path_str = exe_path.to_string_lossy();
-        let app_dir = if let Some(idx) = path_str.find(".app") {
-            std::path::PathBuf::from(&path_str[..idx + 4])
+fn find_language_server_near_exe(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path_str = exe_path.to_string_lossy();
+    let app_dir = if let Some(idx) = path_str.find(".app") {
+        std::path::PathBuf::from(&path_str[..idx + 4])
+    } else {
+        exe_path.to_path_buf()
+    };
+
+    let mut candidates = vec![
+        app_dir.join("Contents/Resources/bin/language_server"),
+        app_dir.join("Contents/Resources/bin/language_server.exe"),
+        app_dir.join("resources/bin/language_server.exe"),
+        app_dir.join("resources/bin/language_server"),
+        app_dir.join("bin/language_server"),
+        app_dir.join("bin/language_server.exe"),
+    ];
+
+    // 也检查可执行文件的上层目录
+    let mut parent = exe_path;
+    for _ in 0..4 {
+        if let Some(p) = parent.parent() {
+            candidates.push(p.join("Contents/Resources/bin/language_server"));
+            candidates.push(p.join("resources/bin/language_server.exe"));
+            candidates.push(p.join("resources/bin/language_server"));
+            candidates.push(p.join("bin/language_server"));
+            parent = p;
         } else {
-            exe_path.clone()
-        };
-
-        let mut candidates = vec![
-            app_dir.join("Contents/Resources/bin/language_server"),
-            app_dir.join("Contents/Resources/bin/language_server.exe"),
-            app_dir.join("resources/bin/language_server.exe"),
-            app_dir.join("resources/bin/language_server"),
-            app_dir.join("bin/language_server"),
-            app_dir.join("bin/language_server.exe"),
-        ];
-
-        // 也检查可执行文件的上层目录
-        let mut parent = exe_path.as_path();
-        for _ in 0..4 {
-            if let Some(p) = parent.parent() {
-                candidates.push(p.join("Contents/Resources/bin/language_server"));
-                candidates.push(p.join("resources/bin/language_server.exe"));
-                candidates.push(p.join("resources/bin/language_server"));
-                candidates.push(p.join("bin/language_server"));
-                parent = p;
-            } else {
-                break;
-            }
-        }
-
-        for candidate in candidates {
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+            break;
         }
     }
-    None
+
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn find_local_language_server_for_exe(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if let Some(found) = find_language_server_near_exe(exe_path) {
+        return Some(found);
+    }
+    let real_exe = std::fs::canonicalize(exe_path).ok()?;
+    if real_exe == exe_path {
+        return None;
+    }
+    find_language_server_near_exe(&real_exe)
+}
+
+/// 尝试从本地已安装的 Antigravity 客户端探测 Hub 语言服务路径
+fn find_local_language_server_path() -> Option<std::path::PathBuf> {
+    let exe_path = crate::modules::process::get_antigravity_executable_path(None)?;
+    find_local_language_server_for_exe(&exe_path)
 }
 
 /// 尝试从本地已安装的 Antigravity 客户端提取同源且完整的 (版本号, CL) 配对

@@ -1,6 +1,7 @@
 use crate::models::AccountBanInfo;
 use crate::models::QuotaData;
 use crate::modules::config;
+use crate::proxy::upstream::business_ai_code;
 use once_cell::sync::Lazy;
 use rquest;
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,22 @@ const NEAR_READY_THRESHOLD: i32 = 95;
 const MAX_RETRIES: u32 = 3;
 const RETRY_DELAY_SECS: u64 = 30;
 
+fn active_persisted_model_limit<'a>(
+    limits: &'a std::collections::HashMap<String, crate::models::account::LiveLimitStatus>,
+    model: &str,
+    now: i64,
+) -> Option<&'a crate::models::account::LiveLimitStatus> {
+    let standard_name = crate::proxy::common::model_mapping::normalize_to_standard_id(model);
+    limits.iter().find_map(|(key, status)| {
+        (crate::proxy::rate_limit::is_active_persisted_long_limit(key, status, now)
+            && (key.eq_ignore_ascii_case(model)
+                || standard_name
+                    .as_ref()
+                    .is_some_and(|standard| key == standard)))
+        .then_some(status)
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct QuotaResponse {
     models: std::collections::HashMap<String, crate::models::OfficialModelInfo>,
@@ -92,6 +109,7 @@ struct QuotaSummaryGroup {
     #[serde(rename = "displayName")]
     display_name: Option<String>,
     description: Option<String>,
+    #[serde(default)]
     buckets: Vec<QuotaSummaryBucket>,
 }
 
@@ -117,6 +135,8 @@ struct LoadProjectResponse {
     current_tier: Option<Tier>,
     #[serde(rename = "paidTier")]
     paid_tier: Option<Tier>,
+    #[serde(rename = "isWorkspaceUser")]
+    is_workspace_user: Option<bool>,
     #[serde(rename = "allowedTiers")]
     allowed_tiers: Option<Vec<Tier>>,
     #[allow(dead_code)]
@@ -149,8 +169,10 @@ struct Tier {
 pub enum BanProbeOutcome {
     /// 数据面推理端点明确返回封禁证据。
     Banned(AccountBanInfo),
-    /// 数据面推理端点返回 2xx：账号当前未被 TOS 封禁。
-    NotBanned,
+    /// 数据面推理端点明确返回账号验证挑战，保留原始响应以提取验证链接。
+    ValidationRequired(String),
+    /// 数据面推理端点返回 2xx：账号当前可正常推理。
+    Healthy,
     /// 网络错误 / 429 / 5xx / 非封禁类 403 等，无法判断（绝不能据此解封）。
     Unknown,
 }
@@ -168,26 +190,19 @@ const BAN_PROBE_ENDPOINTS: [&str; 2] = [
     "https://cloudcode-pa.googleapis.com/v1internal:generateContent",
 ];
 
-/// 兜底探针模型：仅在在线目录不可用时使用。
-const BAN_PROBE_MODEL: &str = "gemini-3.8-flash-low";
-
-/// 运行时解析探针模型：优先使用在线目录推导的当前活跃后台轻量模型，
-/// 避免硬编码模型进入 "Leaving Soon" / 下线状态后探针持续 404/429。
-fn resolved_ban_probe_model() -> String {
-    crate::models::OfficialModelCatalog::resolved_background_model()
-        .filter(|id| !crate::proxy::common::model_gate::is_retired_model_id(id))
-        .unwrap_or_else(|| BAN_PROBE_MODEL.to_string())
-}
-
 /// 纯函数：把一次探针响应归类为封禁 / 未封禁 / 未知。
 ///
-/// 只有「403 + 高置信账号级封禁证据」才算封禁；
 /// 2xx 必须包含真实的 Google 模型响应结构（`candidates`），避免代理拦截页或假 200 误解封；
-/// 验证挑战、区域限制、模型级 403、429、5xx 等一律保持 `Unknown`，避免误伤正常账号。
+/// 验证挑战是独立于封禁的账号级阻断证据，必须落验证锁，不能被压缩成 `Unknown`
+/// 后交给控制面配额接口决定；地区限制、模型级 403、429、5xx 等仍保持 `Unknown`。
 pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOutcome {
+    if crate::models::account::is_html_error_page(body) {
+        return BanProbeOutcome::Unknown;
+    }
+
     if (200..300).contains(&status) {
         if body.contains("\"candidates\"") {
-            return BanProbeOutcome::NotBanned;
+            return BanProbeOutcome::Healthy;
         }
         return BanProbeOutcome::Unknown;
     }
@@ -195,28 +210,23 @@ pub(crate) fn classify_ban_probe_response(status: u16, body: &str) -> BanProbeOu
         return BanProbeOutcome::Unknown;
     }
 
-    let text_lower = body.to_lowercase();
-    // 验证挑战不是账号封禁，交给配额/代理层的验证锁路径处理。
-    // 否则同一份 403 在“配额刷新”和“代理请求”两条路径上会得到不同结论。
-    if text_lower.contains("validation_required")
-        || text_lower.contains("validation_url")
-        || text_lower.contains("verify your account")
-        || text_lower.contains("further action is required")
-    {
-        return BanProbeOutcome::Unknown;
+    // 验证挑战与 TOS 封禁是不同状态：前者需要用户完成验证，后者需要申诉。
+    // 二者都优先于控制面配额 200，不能降级为无法判断。
+    if let Some(info) = AccountBanInfo::classify_upstream(403, body) {
+        return BanProbeOutcome::Banned(info);
     }
-    // 区域限制 / 模型级权限拒绝不是 TOS 封禁；`classify_upstream` 只认高置信封禁词，
-    // 这里不需要额外硬编码关键词。
-    match AccountBanInfo::classify_upstream(403, body) {
-        Some(info) => BanProbeOutcome::Banned(info),
-        None => BanProbeOutcome::Unknown,
+    if is_validation_challenge_body(body) {
+        return BanProbeOutcome::ValidationRequired(body.to_string());
     }
+    // 区域限制 / 模型级权限拒绝不是账号级封禁或验证。
+    BanProbeOutcome::Unknown
 }
 
 /// 探测账号是否被上游封禁。
 ///
-/// 发送一个 `maxOutputTokens = 1` 的最小 `generateContent` 请求：
-/// - 2xx ⇒ `NotBanned`（可作为解封权威依据）；
+/// 使用官方目录选出的后台模型发送简短的 `generateContent` 请求：
+/// - 2xx ⇒ `Healthy`（可作为解封权威依据）；
+/// - 403 + 验证证据 ⇒ `ValidationRequired`；
 /// - 403 + TOS 证据 ⇒ `Banned`；
 /// - 其余 ⇒ `Unknown`，必须保持现有封禁状态，绝不能据此解封。
 ///
@@ -226,50 +236,94 @@ pub async fn probe_account_ban(
     access_token: &str,
     project_id: Option<&str>,
     account_id: Option<&str>,
-    _account_email: Option<&str>,
+    account_email: Option<&str>,
 ) -> BanProbeOutcome {
-    let client = create_standard_client(account_id).await;
-    // 使用官方 wrap_request 生成 100% 完整的 Antigravity 正式出站报文（含 sessionId,
-    // systemInstruction, generationConfig.thinkingConfig, 官方 requestId 与 userAgent），
-    // 彻底解决报文结构不完整被 Google WAF 判定为异常流量导致 429 RESOURCE_EXHAUSTED 的缺陷。
-    let session_id = format!(
-        "ban_probe_{}_{}",
-        chrono::Utc::now().timestamp_millis(),
-        &uuid::Uuid::new_v4().to_string()[..8]
-    );
+    // 使用随机 UUID 会话标识，避免暴露 `ban_probe_` 等自动化探针特征。
+    let session_id = uuid::Uuid::new_v4().to_string();
 
-    let probe_model = resolved_ban_probe_model();
-    let base_request = json!({
-        "model": &probe_model,
-        "contents": [{ "role": "user", "parts": [{ "text": "hi" }] }],
-        "systemInstruction": {
-            "role": "user",
-            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
-        },
-        "generationConfig": {
-            "maxOutputTokens": 32000,
-            "thinkingConfig": {
-                "includeThoughts": true,
-                "thinkingLevel": "LOW"
-            }
-        },
-        "session_id": session_id
-    });
+    let Some(payload) =
+        build_ban_probe_payload_with_email(project_id, account_id, account_email, &session_id)
+    else {
+        tracing::debug!("No active catalog model available for ban probe");
+        return BanProbeOutcome::Unknown;
+    };
+    // 对齐常规代理请求的 Chrome TLS/JA3 指纹，降低后台探针与正常流量之间的特征差异（#4201）
+    let client = create_chrome_client(account_id).await;
 
-    let payload = crate::proxy::mappers::gemini::wrapper::wrap_request(
-        &base_request,
-        project_id.unwrap_or(""),
-        &probe_model,
+    if let Some(license) =
+        business_ai_code::resolve_license(&client, account_id, access_token).await
+    {
+        return probe_enterprise_ban(
+            &client,
+            business_ai_code::API_BASE_URL,
+            access_token,
+            account_id,
+            &license,
+            payload,
+        )
+        .await;
+    }
+    probe_ban_endpoints(
+        &client,
+        &BAN_PROBE_ENDPOINTS,
+        access_token,
         account_id,
-        Some(&session_id),
-        None,
-    );
+        // [Issue #4357] 消费级账号（aicode-consumers）探针请求同样必须携带轨道头，
+        // 否则 Unified(884) 双通道账号会被误判为 403 封禁；企业/GCP 账号保持原样。
+        crate::modules::credential_contract::is_consumer_project(project_id),
+        &payload,
+    )
+    .await
+}
 
+/// 持证账号在 `BAN_PROBE_ENDPOINTS` 上恒为 403，探针必须走推理实际使用的企业端点，
+/// 否则账号一旦被 403 锁定就永远等不到 `Healthy` 来解锁。
+/// 默认探针模型不在许可证目录内时改用目录中的模型，避免模型级拒绝被当成无法判断。
+async fn probe_enterprise_ban(
+    client: &rquest::Client,
+    api_base_url: &str,
+    access_token: &str,
+    account_id: Option<&str>,
+    license: &business_ai_code::EnterpriseLicense,
+    mut payload: serde_json::Value,
+) -> BanProbeOutcome {
+    match business_ai_code::fetch_models(client, api_base_url, access_token, license).await {
+        Ok(models) => {
+            let is_available = models.iter().any(|model| payload["model"] == model.name);
+            let substitute = models.iter().find(|model| model.recommended == Some(true));
+            if let (false, Some(model)) = (is_available, substitute) {
+                payload["model"] = json!(model.name);
+            }
+        }
+        Err(error) => {
+            tracing::debug!(%error, "Enterprise catalog unavailable, using the default probe model")
+        }
+    }
+    let url = format!("{}:generateContent", license.endpoint_at(api_base_url));
+    probe_ban_endpoints(
+        client,
+        &[&url],
+        access_token,
+        account_id,
+        false,
+        &license.build_request(&payload),
+    )
+    .await
+}
+
+async fn probe_ban_endpoints(
+    client: &rquest::Client,
+    endpoints: &[&str],
+    access_token: &str,
+    account_id: Option<&str>,
+    consumer_track: bool,
+    payload: &serde_json::Value,
+) -> BanProbeOutcome {
     let mut last_outcome = BanProbeOutcome::Unknown;
 
-    for ep_url in BAN_PROBE_ENDPOINTS {
-        let response = client
-            .post(ep_url)
+    for ep_url in endpoints {
+        let request = client
+            .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
@@ -279,9 +333,8 @@ pub async fn probe_account_ban(
             // 显式声明 Connection: close，禁止复用 Google 403 封号后被切断的 TCP 连接，
             // 彻底根除短时连续探测时的 UNEXPECTED_EOF / 假 Unknown 异常
             .header(rquest::header::CONNECTION, "close")
-            .json(&payload)
-            .send()
-            .await;
+            .json(payload);
+        let response = with_consumer_track(request, consumer_track).send().await;
 
         match response {
             Ok(response) => {
@@ -297,7 +350,9 @@ pub async fn probe_account_ban(
                 );
                 // 封禁探针为纯后台健康诊断，绝不写入流量日志，保持监控面板清爽纯净
                 match outcome {
-                    BanProbeOutcome::Banned(_) | BanProbeOutcome::NotBanned => return outcome,
+                    BanProbeOutcome::Banned(_)
+                    | BanProbeOutcome::ValidationRequired(_)
+                    | BanProbeOutcome::Healthy => return outcome,
                     BanProbeOutcome::Unknown => {
                         last_outcome = outcome;
                         continue;
@@ -319,12 +374,88 @@ pub async fn probe_account_ban(
     last_outcome
 }
 
+const BAN_PROBE_PROMPTS: &[&str] = &[
+    "Reply with OK if ready.",
+    "Confirm readiness in one short word.",
+    "Give a one-word greeting.",
+    "What is 2 + 2? Answer with just the number.",
+];
+
+fn build_ban_probe_payload_with_email(
+    project_id: Option<&str>,
+    account_id: Option<&str>,
+    account_email: Option<&str>,
+    session_id: &str,
+) -> Option<serde_json::Value> {
+    use crate::models::OfficialModelCatalog;
+    use rand::seq::SliceRandom;
+
+    // 目录可能返回标记为 Leaving Soon 的候选，其中包括原来的 3.8 Flash Medium。
+    let probe_model = OfficialModelCatalog::background_model_candidates()
+        .into_iter()
+        .find(|id| {
+            !crate::proxy::common::model_gate::is_retired_model_id(id)
+                && OfficialModelCatalog::get(id).is_none_or(|info| {
+                    !info.is_disabled()
+                        && info.is_internal != Some(true)
+                        && !info
+                            .tag_title
+                            .is_some_and(|tag| tag.eq_ignore_ascii_case("Leaving Soon"))
+                })
+        })?;
+    let mut rng = rand::thread_rng();
+    let prompt = BAN_PROBE_PROMPTS
+        .choose(&mut rng)
+        .copied()
+        .unwrap_or(BAN_PROBE_PROMPTS[0]);
+    let base_request = json!({
+        "model": &probe_model,
+        "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+        "systemInstruction": {
+            "role": "user",
+            "parts": [{ "text": "You are Antigravity, a helpful assistant." }]
+        },
+        "generationConfig": {
+            "maxOutputTokens": 32000,
+            "thinkingConfig": {
+                "includeThoughts": true,
+                "thinkingLevel": "LOW"
+            }
+        }
+    });
+
+    let mut wrapped = crate::proxy::mappers::gemini::wrapper::wrap_request(
+        &base_request,
+        project_id.unwrap_or(""),
+        &probe_model,
+        account_id,
+        Some(session_id),
+        None,
+    );
+    let (official_user_agent, _) =
+        crate::proxy::mappers::common_utils::resolve_official_fingerprint_for_account(
+            None,
+            account_email,
+        );
+    wrapped["userAgent"] = json!(official_user_agent);
+    Some(wrapped)
+}
+
+/// Get shared HTTP Client (15s timeout) with Chrome TLS/JA3 emulation for inference probes
+async fn create_chrome_client(account_id: Option<&str>) -> rquest::Client {
+    if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
+        pool.get_effective_client(account_id, 15).await
+    } else {
+        crate::utils::http::get_client_for_account(account_id)
+    }
+}
+
 /// Get shared HTTP Client (15s timeout) for pure info fetching (No JA3)
 async fn create_standard_client(account_id: Option<&str>) -> rquest::Client {
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 15).await
     } else {
-        crate::utils::http::get_standard_client()
+        crate::utils::http::get_standard_client_for_account(account_id)
     }
 }
 
@@ -334,7 +465,7 @@ async fn create_long_standard_client(account_id: Option<&str>) -> rquest::Client
     if let Some(pool) = crate::proxy::proxy_pool::get_global_proxy_pool() {
         pool.get_effective_standard_client(account_id, 60).await
     } else {
-        crate::utils::http::get_long_standard_client()
+        crate::utils::http::get_long_standard_client_for_account(account_id)
     }
 }
 
@@ -352,13 +483,46 @@ async fn fetch_project_id(
     account_id: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>) {
     let client = create_standard_client(account_id).await;
+    let account = account_id.and_then(|id| crate::modules::load_account(id).ok());
+    // Explicit GCP projects keep their original business context.
+    let consumer = account.as_ref().is_some_and(|a| {
+        crate::modules::credential_contract::is_consumer_project(a.token.project_id.as_deref())
+            || (!a.token.is_gcp_tos
+                && (a.token.key() == crate::modules::oauth::BUILTIN_UNIFIED_CLIENT_KEY
+                    || a.quota
+                        .as_ref()
+                        .and_then(|q| q.raw_tier.as_deref())
+                        .is_some_and(|id| id.starts_with("ws-"))))
+    });
+    fetch_project_from_endpoints(
+        &client,
+        get_quota_endpoint_health(),
+        &CLOUD_CODE_LOAD_PROJECT_ENDPOINTS,
+        access_token,
+        email,
+        consumer,
+        business_ai_code::API_BASE_URL,
+        account.as_ref().and_then(|a| a.token.project_id.as_deref()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_project_from_endpoints(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    endpoints: &[&str],
+    access_token: &str,
+    email: &str,
+    consumer: bool,
+    enterprise_api_base_url: &str,
+    bound_project: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
     let meta = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints =
-        health_tracker.get_ordered_endpoints(&CLOUD_CODE_LOAD_PROJECT_ENDPOINTS);
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
-        let res = client
+        let request = client
             .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .header(
@@ -369,7 +533,8 @@ async fn fetch_project_id(
             .header(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
-            )
+            );
+        let res = with_consumer_track(request, consumer)
             .json(&meta)
             .send()
             .await;
@@ -379,63 +544,164 @@ async fn fetch_project_id(
                 let status = res.status();
                 if status.is_success() {
                     health_tracker.mark_success(ep_url);
-                    if let Ok(data) = res.json::<LoadProjectResponse>().await {
-                        let project_id = data.project_id.clone();
+                    if let Ok(mut raw_value) = res.json::<serde_json::Value>().await {
+                        // Unbound 884 Unified tokens are initially tagged `antigravity_gcp` +
+                        // `is_gcp_tos = true` and lack `project_id`, causing `loadCodeAssist`
+                        // without `X-Aicode-Account-Track: consumer` to return an empty project
+                        // and `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`. Retry once on the consumer
+                        // track and adopt it only if the server returns a consumer/Workspace project.
+                        let mut retry_consumer_track = !consumer
+                            && crate::proxy::project_resolver::should_retry_load_project_with_consumer_track(
+                                &raw_value,
+                            );
+                        // Licensed Gemini Enterprise accounts receive the same empty response, and
+                        // the consumer track would answer them with a personal free tier. The
+                        // license is the only signal that tells the two apart.
+                        if retry_consumer_track {
+                            match business_ai_code::lookup_license(
+                                client,
+                                enterprise_api_base_url,
+                                access_token,
+                                bound_project,
+                            )
+                            .await
+                            {
+                                Ok(Some(license)) => {
+                                    let tier = "ENTERPRISE".to_string();
+                                    return (
+                                        Some(license.project_id),
+                                        Some(tier.clone()),
+                                        Some(tier),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    // An unknown license state must not overwrite an explicit GCP project.
+                                    retry_consumer_track =
+                                        !crate::modules::credential_contract::is_custom_gcp_project(
+                                            bound_project,
+                                        );
+                                    crate::modules::logger::log_warn(&format!(
+                                        "⚠️  [{}] Gemini Enterprise license lookup failed: {}",
+                                        email, error
+                                    ));
+                                }
+                            }
+                        }
+                        if retry_consumer_track {
+                            let retry_req = client
+                                .post(*ep_url)
+                                .timeout(std::time::Duration::from_secs(15))
+                                .header(
+                                    rquest::header::AUTHORIZATION,
+                                    format!("Bearer {}", access_token),
+                                )
+                                .header(rquest::header::CONTENT_TYPE, "application/json")
+                                .header(
+                                    rquest::header::USER_AGENT,
+                                    crate::constants::current_egress_user_agent().as_str(),
+                                );
+                            match with_consumer_track(retry_req, true)
+                                .json(&meta)
+                                .send()
+                                .await
+                            {
+                                Ok(retry_res) if retry_res.status().is_success() => {
+                                    if let Ok(retry_val) =
+                                        retry_res.json::<serde_json::Value>().await
+                                    {
+                                        if crate::proxy::project_resolver::is_consumer_load_project_response(
+                                            &retry_val,
+                                        ) {
+                                            crate::modules::logger::log_info(&format!(
+                                                "🔄 [{}] loadCodeAssist switched to consumer track at {}",
+                                                email, ep_url
+                                            ));
+                                            raw_value = retry_val;
+                                        }
+                                    }
+                                }
+                                Ok(retry_res) => {
+                                    tracing::debug!(
+                                        account = %email,
+                                        endpoint = ep_url,
+                                        status = %retry_res.status(),
+                                        "loadCodeAssist consumer-track retry returned non-2xx; keeping original response"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::debug!(
+                                        account = %email,
+                                        endpoint = ep_url,
+                                        error = %e,
+                                        "loadCodeAssist consumer-track retry failed; keeping original response"
+                                    );
+                                }
+                            }
+                        }
 
-                        // 等级提取优先级：
-                        // 1. 优先取 paid_tier：若有付费信息（g1-plus-tier / g1-pro-tier / g1-ultra-tier），直接作为权威付费等级；
-                        // 2. 其次取 current_tier：若当前生效档位为 free-tier，则为 FREE；
-                        // 3. 再次检查 allowed_tiers：若包含且仅能用 free-tier，则为 FREE；
-                        // 4. 若 paid_tier 与 current_tier 均为 null（如地理位置受限、受限账号），则权威判为 FREE，绝不误判为 PRO。
-                        let raw_tier = data
-                            .paid_tier
-                            .as_ref()
-                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            .or_else(|| {
-                                data.current_tier
-                                    .as_ref()
-                                    .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            })
-                            .or_else(|| {
-                                data.allowed_tiers.as_ref().and_then(|allowed| {
-                                    allowed
-                                        .iter()
-                                        .find(|t| {
-                                            t.id.as_deref() == Some("free-tier")
-                                                || t.is_default == Some(true)
-                                        })
+                        if let Ok(data) = serde_json::from_value::<LoadProjectResponse>(raw_value) {
+                            let project_id = data.project_id.clone();
+
+                            // paidTier 优先；Workspace 缺少付费等级时不能被 currentTier 降为个人免费档。
+                            let raw_tier = data
+                                .paid_tier
+                                .as_ref()
+                                .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                                .filter(|tier| !tier.trim().is_empty())
+                                .or_else(|| {
+                                    (data.is_workspace_user == Some(true))
+                                        .then(|| "ENTERPRISE".to_string())
+                                })
+                                .or_else(|| {
+                                    data.current_tier
+                                        .as_ref()
                                         .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
                                 })
-                            })
-                            .unwrap_or_else(|| "free-tier".to_string());
+                                .or_else(|| {
+                                    data.allowed_tiers.as_ref().and_then(|allowed| {
+                                        allowed
+                                            .iter()
+                                            .find(|t| {
+                                                t.id.as_deref() == Some("free-tier")
+                                                    || t.is_default == Some(true)
+                                            })
+                                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
+                                    })
+                                })
+                                .unwrap_or_else(|| "free-tier".to_string());
 
-                        let subscription_tier = {
-                            let normalized =
-                                crate::models::quota::normalize_subscription_tier(&raw_tier);
-                            if crate::models::quota::is_known_tier(&normalized) {
-                                Some(normalized)
-                            } else {
-                                // standard-tier 或其他未知档位安全归入 FREE
-                                Some("FREE".to_string())
+                            let subscription_tier = {
+                                let normalized =
+                                    crate::models::quota::normalize_subscription_tier(&raw_tier);
+                                if crate::models::quota::is_known_tier(&normalized)
+                                    || crate::models::quota::workspace_subscription_tier(&raw_tier)
+                                        .is_some()
+                                {
+                                    Some(normalized)
+                                } else {
+                                    // standard-tier 或其他未知档位安全归入 FREE
+                                    Some("FREE".to_string())
+                                }
+                            };
+
+                            if let Some(ref tier) = subscription_tier {
+                                crate::modules::logger::log_info(&format!(
+                                    "📊 [{}] Subscription identified successfully: {} (raw: {})",
+                                    email, tier, raw_tier
+                                ));
                             }
-                        };
 
-                        if let Some(ref tier) = subscription_tier {
-                            crate::modules::logger::log_info(&format!(
-                                "📊 [{}] Subscription identified successfully: {} (raw: {})",
-                                email, tier, raw_tier
-                            ));
+                            if ep_idx > 0 {
+                                crate::modules::logger::log_info(&format!(
+                                    "loadCodeAssist fallback succeeded at endpoint #{} ({})",
+                                    ep_idx + 1,
+                                    ep_url
+                                ));
+                            }
+
+                            return (project_id, subscription_tier, Some(raw_tier));
                         }
-
-                        if ep_idx > 0 {
-                            crate::modules::logger::log_info(&format!(
-                                "loadCodeAssist fallback succeeded at endpoint #{} ({})",
-                                ep_idx + 1,
-                                ep_url
-                            ));
-                        }
-
-                        return (project_id, subscription_tier, Some(raw_tier));
                     }
                 } else {
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
@@ -492,19 +758,13 @@ pub async fn fetch_quota_with_cache(
     cached_project_id: Option<&str>,
     account_id: Option<&str>,
 ) -> crate::error::AppResult<(QuotaData, Option<String>)> {
-    use crate::error::AppError;
-
     // `loadCodeAssist` 是订阅等级的唯一权威来源，必须每次都调用。
     //
     // 历史实现为了「省一次 API 调用」，在 project_id 已缓存且账号已有 tier 时直接跳过
     // loadCodeAssist。后果是：一个账号一旦被写入错误的 tier，就再也不可能被纠正
     // —— 这正是「免费账号被标记成 Pro 后永远是 Pro」无法自愈的原因。
     //
-    // 而实测三个接口（fetchAvailableModels / retrieveUserQuotaSummary / loadCodeAssist）
-    // 都完全忽略 project 字段，缓存 project_id 本身不带来任何收益，
-    // 这个「优化」只剩副作用，因此移除。
-    //
-    // 现在：始终调用；仅在上游返回空值时用缓存/已存值兜底，避免网络抖动把数据抹掉。
+    // 始终调用 loadCodeAssist；仅在上游返回空值时用缓存/已存值兜底，避免网络抖动把数据抹掉。
     let (fresh_project_id, fresh_tier, fresh_raw_tier) =
         fetch_project_id(access_token, email, account_id).await;
 
@@ -522,33 +782,150 @@ pub async fn fetch_quota_with_cache(
     let subscription_tier = fresh_tier.or(existing_tier);
     let raw_tier = fresh_raw_tier.or(existing_raw_tier);
 
-    // We keep project_id to store in the DB, but we NO LONGER force inject it into payload if it's absent
-
     let client = create_standard_client(account_id).await;
-    let payload = if let Some(ref pid) = project_id {
-        json!({ "project": pid })
+    let (mut quota, project_id) = fetch_quota_from_endpoints(
+        &client,
+        get_quota_endpoint_health(),
+        &QUOTA_API_ENDPOINTS,
+        &QUOTA_SUMMARY_ENDPOINTS,
+        access_token,
+        email,
+        account_id,
+        project_id,
+        subscription_tier,
+        raw_tier,
+    )
+    .await?;
+
+    if !quota.is_forbidden {
+        if let Some(license) =
+            business_ai_code::resolve_license(&client, account_id, access_token).await
+        {
+            let previous = existing_account
+                .and_then(|account| account.quota)
+                .map(|quota| quota.models)
+                .unwrap_or_default();
+            apply_enterprise_models(
+                &client,
+                business_ai_code::API_BASE_URL,
+                access_token,
+                email,
+                &license,
+                previous,
+                &mut quota,
+            )
+            .await;
+        }
+    }
+    Ok((quota, project_id))
+}
+
+/// 用许可证的模型目录替换 `cloudcode-pa` 返回的模型列表：持证账号的推理只走企业端点，
+/// 模型门禁必须以该端点的目录为准。两边都有的模型保留已解析的额度。
+/// 目录查询失败或为空时沿用上次快照，避免一次网络抖动让企业模型整体下线。
+async fn apply_enterprise_models(
+    client: &rquest::Client,
+    api_base_url: &str,
+    access_token: &str,
+    email: &str,
+    license: &business_ai_code::EnterpriseLicense,
+    previous: Vec<crate::models::quota::ModelQuota>,
+    quota: &mut QuotaData,
+) {
+    let result = business_ai_code::fetch_models(client, api_base_url, access_token, license).await;
+    match result {
+        Ok(models) if !models.is_empty() => {
+            quota.models = models
+                .into_iter()
+                .map(
+                    |model| match quota.models.iter().find(|known| known.name == model.name) {
+                        Some(known) => crate::models::quota::ModelQuota {
+                            percentage: known.percentage,
+                            reset_time: known.reset_time.clone(),
+                            ..model
+                        },
+                        None => model,
+                    },
+                )
+                .collect();
+        }
+        outcome => {
+            crate::modules::logger::log_warn(&format!(
+                "⚠️  [{}] Gemini Enterprise model catalog unavailable: {}",
+                email,
+                outcome.err().unwrap_or_else(|| "empty catalog".to_string())
+            ));
+            if !previous.is_empty() {
+                quota.models = previous;
+            }
+        }
+    }
+}
+
+fn with_consumer_track(request: rquest::RequestBuilder, enabled: bool) -> rquest::RequestBuilder {
+    if enabled {
+        request.header(
+            crate::modules::credential_contract::ACCOUNT_TRACK_HEADER,
+            crate::modules::credential_contract::ACCOUNT_TRACK_CONSUMER,
+        )
     } else {
-        json!({}) // Empty payload fallback
+        request
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_quota_from_endpoints(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    quota_endpoints: &[&str],
+    summary_endpoints: &[&str],
+    access_token: &str,
+    email: &str,
+    account_id: Option<&str>,
+    project_id: Option<String>,
+    subscription_tier: Option<String>,
+    raw_tier: Option<String>,
+) -> crate::error::AppResult<(QuotaData, Option<String>)> {
+    use crate::error::AppError;
+
+    // Consumer accounts need the consumer project fallback to avoid a misleading full quota
+    // when `project` is omitted; enterprise accounts must resolve their own project and must
+    // never borrow the consumer project.
+    let effective_project = project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            crate::modules::credential_contract::fallback_project_id_for_email(Some(email))
+                .map(str::to_owned)
+        });
+    let payload = match effective_project.as_deref() {
+        Some(pid) => json!({ "project": pid }),
+        None => json!({}),
     };
 
     let mut last_error: Option<AppError> = None;
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints = health_tracker.get_ordered_endpoints(&QUOTA_API_ENDPOINTS);
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(quota_endpoints);
 
     for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
         let has_next = ep_idx + 1 < candidate_endpoints.len();
 
-        match client
+        let request = client
             .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
-            )
-            .json(&payload)
-            .send()
-            .await
+            );
+        match with_consumer_track(
+            request,
+            crate::modules::credential_contract::is_consumer_project(effective_project.as_deref()),
+        )
+        .json(&payload)
+        .send()
+        .await
         {
             Ok(response) => {
                 // Convert HTTP error status to AppError
@@ -561,17 +938,33 @@ pub async fn fetch_quota_with_cache(
                         health_tracker.mark_failure(ep_url);
                     }
 
-                    // 403 说明该账号本身不可用（未验证 / 被限制）。
+                    // 403 说明该账号本身不可用（未验证 / 被限制），但需排除 HTML 网关错误页与端点级/内部网关型 403（如 Sandbox ÜberProxy Lockdown）。
                     if status == rquest::StatusCode::FORBIDDEN {
                         let text = response.text().await.unwrap_or_default();
+                        if crate::models::account::is_html_error_page(&text)
+                            || crate::models::account::is_non_account_endpoint_forbidden(&text)
+                        {
+                            health_tracker.mark_failure(ep_url);
+                            crate::modules::logger::log_warn(&format!(
+                                "Quota API {} returned non-account endpoint/HTML 403, skipping forbidden snapshot",
+                                ep_url
+                            ));
+                            last_error = Some(AppError::Network(
+                                format!(
+                                    "Quota API {ep_url} returned a non-account endpoint/HTML 403"
+                                ),
+                                None,
+                            ));
+                            continue;
+                        }
                         crate::modules::logger::log_warn(&format!(
                             "Account unauthorized (403 Forbidden): {}",
                             text
                         ));
-                        // 封禁优先于验证锁，且地区不支持 403 不应走临时验证锁定 (#3995)
+                        // 封禁优先于验证锁，且地区不支持/端点级 403 不应走临时验证锁定 (#3995)
                         let is_validation =
                             crate::models::AccountBanInfo::classify_upstream(403, &text).is_none()
-                                && !crate::models::account::is_location_unsupported_error(&text)
+                                && !crate::models::account::is_non_account_403_error(&text)
                                 && is_validation_challenge_body(&text);
                         let q = record_quota_403_forbidden(
                             account_id,
@@ -594,15 +987,18 @@ pub async fn fetch_quota_with_cache(
                             "Quota API {} returned {}, falling back to next endpoint",
                             ep_url, status
                         ));
-                        last_error = Some(AppError::Unknown(format!("HTTP {} - {}", status, text)));
+                        last_error = Some(AppError::Network(
+                            format!("HTTP {} - {}", status, text),
+                            Some(status.as_u16()),
+                        ));
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                         continue; // 换下一个 endpoint
                     }
 
-                    return Err(AppError::Unknown(format!(
-                        "API Error: {} - {}",
-                        status, text
-                    )));
+                    return Err(AppError::Network(
+                        format!("API Error: {} - {}", status, text),
+                        Some(status.as_u16()),
+                    ));
                 }
 
                 health_tracker.mark_success(ep_url);
@@ -681,24 +1077,39 @@ pub async fn fetch_quota_with_cache(
 
                 // 归一化订阅等级。注意：**不再**用模型列表做兜底推断
                 // （fetchAvailableModels 对免费号和 Pro 号返回完全相同的全量目录）。
-                let final_tier =
-                    crate::models::quota::resolve_subscription_tier(subscription_tier.as_deref());
+                let final_tier = raw_tier
+                    .as_deref()
+                    .and_then(crate::models::quota::workspace_subscription_tier)
+                    .unwrap_or_else(|| {
+                        crate::models::quota::resolve_subscription_tier(
+                            subscription_tier.as_deref(),
+                        )
+                    });
                 quota_data.subscription_tier = Some(final_tier.clone());
                 quota_data.raw_tier = raw_tier.clone();
-                let is_ultra = final_tier == "ULTRA";
+                let is_ultra = final_tier == "ULTRA"
+                    && raw_tier
+                        .as_deref()
+                        .and_then(crate::models::quota::workspace_subscription_tier)
+                        .is_none();
 
                 // Best-effort: 先行获取分组配额摘要 (weekly + 5h windows)。
                 // 若 retrieveUserQuotaSummary 返回明确的人机验证或封禁 403，直接中止配额构建并标记账号受限，
                 // 防止静态目录 fetchAvailableModels 200 OK 被误判为 100% 健康账号。
-                let mut quota_groups = match fetch_quota_summary(
+                let (mut quota_groups, summary_denied) = match fetch_quota_summary(
+                    client,
+                    health_tracker,
+                    summary_endpoints,
                     access_token,
                     email,
-                    project_id.as_deref(),
-                    account_id,
+                    &payload,
                 )
                 .await
                 {
-                    QuotaSummaryOutcome::Groups(groups) => Some(groups),
+                    QuotaSummaryOutcome::Groups {
+                        groups,
+                        prior_denial,
+                    } => (Some(groups), prior_denial),
                     QuotaSummaryOutcome::AccountBlocked {
                         body,
                         is_validation,
@@ -712,8 +1123,21 @@ pub async fn fetch_quota_with_cache(
                         );
                         return Ok((q, project_id.clone()));
                     }
-                    QuotaSummaryOutcome::Unavailable => None,
+                    QuotaSummaryOutcome::Denied => (None, true),
+                    QuotaSummaryOutcome::Unavailable => (None, false),
                 };
+
+                // A denied summary cannot invalidate a recent, explicit model-level
+                // QUOTA_EXHAUSTED response persisted from the inference path.
+                let persisted_live_limits = if summary_denied {
+                    account_id
+                        .and_then(|id| crate::modules::load_account(id).ok())
+                        .map(|account| account.live_limited_models)
+                        .unwrap_or_default()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let now = chrono::Utc::now().timestamp();
 
                 // Pre-collect any active Gemini 4+ codenames returned by fetchAvailableModels
                 // so future dedicated groups (even with short names like "Helium") are isolated
@@ -765,11 +1189,13 @@ pub async fn fetch_quota_with_cache(
 
                     // 1. 提取模型级额度（若上游依然携带 quotaInfo）
                     let model_pct: Option<i32> = model_quota_percentage(info.quota_info.as_ref());
-                    let model_reset: Option<String> = info
+                    let raw_reset = info
                         .quota_info
                         .as_ref()
-                        .and_then(|qi| qi.reset_time.clone())
-                        .filter(|s| !s.is_empty());
+                        .and_then(|qi| qi.reset_time.as_deref());
+                    let model_reset = raw_reset
+                        .filter(|s| usable_model_reset(s))
+                        .map(str::to_owned);
 
                     // 2. 提取分组配额（来自 retrieveUserQuotaSummary 的 5h 与 weekly 双窗口）
                     let mut group_pct: Option<i32> = None;
@@ -876,8 +1302,9 @@ pub async fn fetch_quota_with_cache(
                     // 3. 综合模型级与分组级额度：
                     // - 若上游不再下发模型级 quotaInfo（如当前 Gemini 系）：自动回退使用分组额度
                     // - 若两者皆存在：取两者更严格的额度，但模型级显式为 0% 时绝不被正数分组覆盖
-                    // - 若两者皆缺失：保留模型记录（100% 缺省，但不虚构耗尽重置时间），允许调度并由上游做最终鉴权
-                    let (final_percentage, final_reset) = match (model_pct, group_pct) {
+                    // - 分组接口拒绝访问且没有模型读数时，保留旧快照，不把未知写成 100%
+                    // - 其余缺省情况保留模型记录，由上游做最终鉴权
+                    let (mut final_percentage, mut final_reset) = match (model_pct, group_pct) {
                         (Some(m_p), Some(g_p)) => {
                             if m_p <= 0 {
                                 (0, model_reset.or(group_reset).unwrap_or_default())
@@ -893,8 +1320,35 @@ pub async fn fetch_quota_with_cache(
                         }
                         (Some(m_p), None) => (m_p, model_reset.unwrap_or_default()),
                         (None, Some(g_p)) => (g_p, group_reset.unwrap_or_default()),
+                        // #3091: don't replace the last snapshot with 0% or the 100% fallback
+                        // when an epoch placeholder is the only model signal.
+                        (None, None) if raw_reset.is_some_and(|s| !s.is_empty()) => {
+                            return Err(AppError::Network(
+                                format!("No usable quota for {name}: placeholder reset time"),
+                                None,
+                            ));
+                        }
+                        (None, None) if summary_denied => {
+                            return Err(AppError::Network(
+                                format!(
+                                    "Quota summary denied and no model quota reported for {name}"
+                                ),
+                                None,
+                            ));
+                        }
                         (None, None) => (100, String::new()),
                     };
+
+                    if summary_denied {
+                        if let Some(status) =
+                            active_persisted_model_limit(&persisted_live_limits, &name, now)
+                        {
+                            final_percentage = 0;
+                            if let Some(reset) = chrono::DateTime::from_timestamp(status.until, 0) {
+                                final_reset = reset.to_rfc3339();
+                            }
+                        }
+                    }
 
                     let model_quota = crate::models::quota::ModelQuota {
                         name,
@@ -1135,8 +1589,15 @@ pub async fn fetch_quota_with_cache(
 
 #[derive(Debug)]
 enum QuotaSummaryOutcome {
-    Groups(Vec<crate::models::quota::QuotaGroup>),
-    AccountBlocked { body: String, is_validation: bool },
+    Groups {
+        groups: Vec<crate::models::quota::QuotaGroup>,
+        prior_denial: bool,
+    },
+    AccountBlocked {
+        body: String,
+        is_validation: bool,
+    },
+    Denied,
     Unavailable,
 }
 
@@ -1163,7 +1624,7 @@ fn is_account_ineligible_body(body: &str) -> bool {
 /// 4. Account-level ineligibility (`Some(false)` -> `mark_account_forbidden`);
 /// 5. Generic permission error (`None` for GCP/Vertex fallback).
 pub(crate) fn classify_quota_summary_403(body: &str) -> Option<bool> {
-    if crate::models::account::is_location_unsupported_error(body) {
+    if crate::models::account::is_non_account_403_error(body) {
         None
     } else if crate::models::AccountBanInfo::classify_upstream(403, body).is_some() {
         Some(false)
@@ -1206,40 +1667,56 @@ fn record_quota_403_forbidden(
     q
 }
 
+fn subscription_track_mismatch(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = &value["error"];
+    error["status"] == "SUBSCRIPTION_REQUIRED"
+        || error["reason"] == "SUBSCRIPTION_REQUIRED"
+        || error["details"].as_array().is_some_and(|details| {
+            details
+                .iter()
+                .any(|d| d["reason"] == "SUBSCRIPTION_REQUIRED")
+        })
+        || error["message"].as_str().is_some_and(|m| {
+            m.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == "SUBSCRIPTION_REQUIRED")
+        })
+}
+
 /// Fetch grouped quota summary (weekly + 5h windows) via retrieveUserQuotaSummary.
 ///
-/// Best-effort on transient or unsupported endpoint errors (`Unavailable`), while
-/// explicitly propagating `VALIDATION_REQUIRED` and high-confidence ban `403`s so
-/// inaccessible accounts are not treated as 100% healthy.
+/// Try the fallback endpoint before treating a generic 403 as a denied quota read.
+/// Explicit account restrictions remain distinct from quota read failures.
 async fn fetch_quota_summary(
+    client: &rquest::Client,
+    health_tracker: &crate::proxy::upstream::client::EndpointHealthTracker,
+    endpoints: &[&str],
     access_token: &str,
     email: &str,
-    project_id: Option<&str>,
-    account_id: Option<&str>,
+    payload: &serde_json::Value,
 ) -> QuotaSummaryOutcome {
-    let client = create_standard_client(account_id).await;
-    let payload = if let Some(pid) = project_id {
-        json!({ "project": pid })
-    } else {
-        json!({})
-    };
+    let candidate_endpoints = health_tracker.get_ordered_endpoints(endpoints);
 
-    let health_tracker = get_quota_endpoint_health();
-    let candidate_endpoints = health_tracker.get_ordered_endpoints(&QUOTA_SUMMARY_ENDPOINTS);
-
-    for (ep_idx, ep_url) in candidate_endpoints.iter().enumerate() {
-        let res = client
+    let mut denied = false;
+    let mut consumer =
+        crate::modules::credential_contract::is_consumer_project(payload["project"].as_str());
+    let mut endpoints = candidate_endpoints.iter().enumerate();
+    let mut retry = None;
+    while let Some((ep_idx, ep_url)) = retry.take().or_else(|| endpoints.next()) {
+        let request = client
             .post(*ep_url)
             .timeout(std::time::Duration::from_secs(15))
             .bearer_auth(access_token)
             .header(
                 rquest::header::USER_AGENT,
                 crate::constants::current_egress_user_agent().as_str(),
-            )
-            .json(&payload)
+            );
+        let res = with_consumer_track(request, consumer)
+            .json(payload)
             .send()
             .await;
-
         match res {
             Ok(response) => {
                 let status = response.status();
@@ -1256,6 +1733,13 @@ async fn fetch_quota_summary(
                                 is_validation,
                             };
                         }
+                        // Preserve validation/ban precedence and retry only an explicit track mismatch once.
+                        if !consumer && subscription_track_mismatch(&body) {
+                            consumer = true;
+                            retry = Some((ep_idx, ep_url));
+                            continue;
+                        }
+                        denied = true;
                     }
 
                     if crate::proxy::upstream::client::should_try_next_endpoint_for_url(
@@ -1286,7 +1770,7 @@ async fn fetch_quota_summary(
                             "QuotaSummary JSON parse failed for {}: {}",
                             email, e
                         ));
-                        return QuotaSummaryOutcome::Unavailable;
+                        continue;
                     }
                 };
 
@@ -1306,7 +1790,11 @@ async fn fetch_quota_summary(
                     .collect();
 
                 tracing::debug!("[{}] QuotaSummary fetched {} groups", email, groups.len());
-                return QuotaSummaryOutcome::Groups(groups);
+                // The fallback can omit quota for some models, even when its HTTP request succeeds.
+                return QuotaSummaryOutcome::Groups {
+                    groups,
+                    prior_denial: denied,
+                };
             }
             Err(e) => {
                 health_tracker.mark_failure(ep_url);
@@ -1319,6 +1807,9 @@ async fn fetch_quota_summary(
         }
     }
 
+    if denied {
+        return QuotaSummaryOutcome::Denied;
+    }
     QuotaSummaryOutcome::Unavailable
 }
 
@@ -1348,33 +1839,17 @@ pub async fn fetch_all_quotas(
 pub async fn get_valid_token_for_warmup(
     account: &crate::models::account::Account,
 ) -> Result<(String, String), String> {
-    let mut account = account.clone();
-
-    // Check and auto-refresh token
-    let new_token =
-        crate::modules::oauth::ensure_fresh_token(&account.token, Some(&account.id)).await?;
-
-    // If token changed (meant refreshed), save it
-    if new_token.access_token != account.token.access_token {
-        account.token = new_token;
-        if let Err(e) = crate::modules::account::save_account(&account) {
-            crate::modules::logger::log_warn(&format!(
-                "[Warmup] Failed to save refreshed token: {}",
-                e
-            ));
-        } else {
-            crate::modules::logger::log_info(&format!(
-                "[Warmup] Successfully refreshed and saved new token for {}",
-                account.email
-            ));
-        }
-    }
+    use crate::modules::oauth::{RefreshScope, TOKEN_REFRESH_SKEW_SECONDS};
+    let token = crate::modules::account::refresh_stored(
+        account,
+        RefreshScope::Primary(TOKEN_REFRESH_SKEW_SECONDS),
+    )
+    .await?;
 
     // 探活只需要 project_id，不需要每次重新拉取订阅等级。已有缓存时直接复用，
     // 避免自动选号遍历多个候选时重复请求 loadCodeAssist。
     // 注意：fetch_quota_with_cache 仍必须每次调用 loadCodeAssist 作为 tier 权威源。
-    let final_pid = if let Some(pid) = account
-        .token
+    let final_pid = if let Some(pid) = token
         .project_id
         .as_deref()
         .map(str::trim)
@@ -1382,20 +1857,43 @@ pub async fn get_valid_token_for_warmup(
     {
         pid.to_string()
     } else {
-        let (project_id, _, _) = fetch_project_id(
-            &account.token.access_token,
-            &account.email,
-            Some(&account.id),
-        )
-        .await;
-        project_id.unwrap_or_else(|| "bamboo-precept-lgxtn".to_string())
+        let (project_id, _, _) =
+            fetch_project_id(&token.access_token, &account.email, Some(&account.id)).await;
+        match project_id.or_else(|| {
+            crate::modules::credential_contract::fallback_project_id_for_email(Some(&account.email))
+                .map(str::to_owned)
+        }) {
+            Some(pid) => pid,
+            None => {
+                return Err(format!(
+                    "账号 {} 缺少可用的 project_id，无法执行预热",
+                    account.email
+                ))
+            }
+        }
     };
 
-    Ok((account.token.access_token, final_pid))
+    Ok((token.access_token, final_pid))
 }
 
-/// Send warmup request via proxy internal API
-pub async fn warmup_model_directly(
+/// 单次预热尝试结果，供调用方在 403/429 时立即熔断该账号剩余模型预热。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmupAttemptOutcome {
+    Succeeded,
+    TransientFailure,
+    CircuitBreak,
+}
+
+fn classify_warmup_failure_status(status: u16) -> WarmupAttemptOutcome {
+    if status == 403 || status == 429 {
+        WarmupAttemptOutcome::CircuitBreak
+    } else {
+        WarmupAttemptOutcome::TransientFailure
+    }
+}
+
+/// Send warmup request via proxy internal API and return structured outcome.
+pub async fn warmup_model_directly_with_outcome(
     access_token: &str,
     model_name: &str,
     project_id: &str,
@@ -1403,7 +1901,7 @@ pub async fn warmup_model_directly(
     percentage: i32,
     account_id: Option<&str>,
     probe_intent: bool,
-) -> bool {
+) -> WarmupAttemptOutcome {
     // Get currently configured proxy port
     let port = config::load_app_config()
         .map(|c| c.proxy.port)
@@ -1438,6 +1936,7 @@ pub async fn warmup_model_directly(
     match resp {
         Ok(response) => {
             let status = response.status();
+            let status_code = status.as_u16();
             let text = response.text().await.unwrap_or_default();
             if status.is_success() {
                 if let Ok(parsed) =
@@ -1449,20 +1948,23 @@ pub async fn warmup_model_directly(
                             "[Warmup] ✗ {} for {} (was {}%): {} (WarmupResponse.success=false)",
                             model_name, email, percentage, detail
                         ));
-                        return false;
+                        return parsed
+                            .status
+                            .map(classify_warmup_failure_status)
+                            .unwrap_or(WarmupAttemptOutcome::TransientFailure);
                     }
                 }
                 crate::modules::logger::log_info(&format!(
                     "[Warmup] ✓ Triggered {} for {} (was {}%)",
                     model_name, email, percentage
                 ));
-                true
+                WarmupAttemptOutcome::Succeeded
             } else {
                 crate::modules::logger::log_error(&format!(
                     "[Warmup] ✗ {} for {} (was {}%): HTTP {} - {} (非服务端故障)",
                     model_name, email, percentage, status, text
                 ));
-                false
+                classify_warmup_failure_status(status_code)
             }
         }
         Err(e) => {
@@ -1470,9 +1972,32 @@ pub async fn warmup_model_directly(
                 "[Warmup] ✗ {} for {} (was {}%): {} (网络请求异常，非服务端故障)",
                 model_name, email, percentage, e
             ));
-            false
+            WarmupAttemptOutcome::TransientFailure
         }
     }
+}
+
+/// Send warmup request via proxy internal API
+pub async fn warmup_model_directly(
+    access_token: &str,
+    model_name: &str,
+    project_id: &str,
+    email: &str,
+    percentage: i32,
+    account_id: Option<&str>,
+    probe_intent: bool,
+) -> bool {
+    warmup_model_directly_with_outcome(
+        access_token,
+        model_name,
+        project_id,
+        email,
+        percentage,
+        account_id,
+        probe_intent,
+    )
+    .await
+        == WarmupAttemptOutcome::Succeeded
 }
 
 pub(crate) fn is_account_eligible_for_warmup(
@@ -1505,13 +2030,39 @@ fn warmup_candidate_rank(name_lower: &str) -> u8 {
     }
 }
 
-pub(crate) fn select_models_for_manual_warmup(
+pub(crate) fn is_warmup_model_policy_allowed(
+    name: &str,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+) -> bool {
+    let lower = name.trim().to_lowercase();
+    !lower.is_empty()
+        && !lower.contains("-disabled")
+        && !lower.ends_with("_disabled")
+        && lower != "gemini-flash-worker-agy"
+        && !crate::proxy::common::model_mapping::is_model_blocked_by_config(
+            name,
+            hide_unlisted_official_models,
+            blocked_models,
+        )
+}
+
+fn select_models_for_manual_warmup_detailed(
     fresh_quota: &QuotaData,
-) -> Vec<(String, String, i32)> {
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+    email: &str,
+    now_ts: i64,
+) -> Vec<(String, String, i32, Vec<String>)> {
     let is_ultra = fresh_quota
         .subscription_tier
         .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("ULTRA"));
+        .is_some_and(|t| t.eq_ignore_ascii_case("ULTRA"))
+        && fresh_quota
+            .raw_tier
+            .as_deref()
+            .and_then(crate::models::quota::workspace_subscription_tier)
+            .is_none();
     let mut known_codenames: Vec<String> = Vec::new();
     for m in &fresh_quota.models {
         if let Some(code) = extract_g4_codename(&m.name.to_lowercase()) {
@@ -1525,13 +2076,16 @@ pub(crate) fn select_models_for_manual_warmup(
         .quota_groups
         .as_deref()
         .filter(|g| !g.is_empty());
-    let mut selected: Vec<(String, String, i32, u8)> = Vec::new();
+    let mut selected: Vec<(String, String, i32, u8, Vec<String>)> = Vec::new();
 
     for m in &fresh_quota.models {
         if m.percentage < 100 {
             continue;
         }
-        let lower = m.name.to_lowercase();
+        let lower = m.name.trim().to_lowercase();
+        if !is_warmup_model_policy_allowed(&m.name, hide_unlisted_official_models, blocked_models) {
+            continue;
+        }
         let fallback_series_key = || -> Option<String> {
             if lower.starts_with("claude") || lower.starts_with("gpt") {
                 Some("series:claude-3p".to_string())
@@ -1550,6 +2104,7 @@ pub(crate) fn select_models_for_manual_warmup(
             }
         };
 
+        let weekly_history_keys;
         let series_key = if let Some(group_list) = groups {
             match match_quota_group_for_model_with_codenames(
                 group_list,
@@ -1559,6 +2114,13 @@ pub(crate) fn select_models_for_manual_warmup(
             ) {
                 QuotaGroupMatch::SkipUnauthorized => continue,
                 QuotaGroupMatch::Matched(group) => {
+                    weekly_history_keys =
+                        crate::modules::scheduler::weekly_warmup_history_keys_for_group(
+                            email,
+                            fresh_quota,
+                            group,
+                            now_ts,
+                        );
                     if let Some(code) = group.dedicated_g4_codename(&known_codenames) {
                         format!("group:g4-{}", code)
                     } else if group.is_third_party() {
@@ -1569,12 +2131,27 @@ pub(crate) fn select_models_for_manual_warmup(
                         "group:gemini".to_string()
                     }
                 }
-                QuotaGroupMatch::NoGroupKeep => match fallback_series_key() {
-                    Some(k) => k,
-                    None => continue,
-                },
+                QuotaGroupMatch::NoGroupKeep => {
+                    weekly_history_keys =
+                        crate::modules::scheduler::weekly_warmup_history_keys_for_model(
+                            email,
+                            fresh_quota,
+                            &m.name,
+                            now_ts,
+                        );
+                    match fallback_series_key() {
+                        Some(k) => k,
+                        None => continue,
+                    }
+                }
             }
         } else {
+            weekly_history_keys = crate::modules::scheduler::weekly_warmup_history_keys_for_model(
+                email,
+                fresh_quota,
+                &m.name,
+                now_ts,
+            );
             match fallback_series_key() {
                 Some(k) => k,
                 None => continue,
@@ -1587,15 +2164,24 @@ pub(crate) fn select_models_for_manual_warmup(
                 existing.1 = m.name.clone();
                 existing.2 = m.percentage;
                 existing.3 = rank;
+                existing.4 = weekly_history_keys;
             }
         } else {
-            selected.push((series_key, m.name.clone(), m.percentage, rank));
+            selected.push((
+                series_key,
+                m.name.clone(),
+                m.percentage,
+                rank,
+                weekly_history_keys,
+            ));
         }
     }
 
     selected
         .into_iter()
-        .map(|(series_key, name, pct, _)| (series_key, name, pct))
+        .map(|(series_key, name, pct, _, weekly_history_keys)| {
+            (series_key, name, pct, weekly_history_keys)
+        })
         .collect()
 }
 
@@ -1620,6 +2206,15 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             "[Warmup] Screening models for {} accounts...",
             target_accounts.len()
         ));
+
+        let (hide_unlisted_official_models, blocked_models) = config::load_app_config()
+            .map(|c| {
+                (
+                    c.proxy.hide_unlisted_official_models,
+                    c.proxy.blocked_models,
+                )
+            })
+            .unwrap_or((false, Vec::new()));
 
         let mut warmup_items = Vec::new();
         let mut has_near_ready_models = false;
@@ -1680,16 +2275,27 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         continue;
                     }
 
-                    if fresh_quota
-                        .models
-                        .iter()
-                        .any(|m| m.percentage >= NEAR_READY_THRESHOLD && m.percentage < 100)
-                    {
+                    if fresh_quota.models.iter().any(|m| {
+                        m.percentage >= NEAR_READY_THRESHOLD
+                            && m.percentage < 100
+                            && is_warmup_model_policy_allowed(
+                                &m.name,
+                                hide_unlisted_official_models,
+                                &blocked_models,
+                            )
+                    }) {
                         has_near_ready_models = true;
                     }
 
-                    for (series_key, model_to_ping, pct) in
-                        select_models_for_manual_warmup(&fresh_quota)
+                    let screen_now_ts = chrono::Utc::now().timestamp();
+                    for (series_key, model_to_ping, pct, weekly_history_keys) in
+                        select_models_for_manual_warmup_detailed(
+                            &fresh_quota,
+                            hide_unlisted_official_models,
+                            &blocked_models,
+                            &email,
+                            screen_now_ts,
+                        )
                     {
                         warmup_items.push((
                             id.clone(),
@@ -1699,6 +2305,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                             token.clone(),
                             pid.clone(),
                             pct,
+                            weekly_history_keys,
                         ));
                     }
                 }
@@ -1709,7 +2316,7 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
             let total_before = warmup_items.len();
 
             // Filter out series/models warmed up within 4 hours
-            warmup_items.retain(|(_, email, series_key, model, _, _, _)| {
+            warmup_items.retain(|(_, email, series_key, model, _, _, _, _)| {
                 let series_history_key = format!("{}:{}:100", email, series_key);
                 let model_history_key = format!("{}:{}:100", email, model);
                 !crate::modules::scheduler::check_cooldown(&series_history_key, 14400)
@@ -1745,9 +2352,17 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
 
             tokio::spawn(async move {
                 let mut success = 0;
-                let now_ts = chrono::Utc::now().timestamp();
 
-                type WarmupTaskItem = (String, String, String, String, String, String, i32);
+                type WarmupTaskItem = (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                    i32,
+                    Vec<String>,
+                );
                 let mut account_tasks: std::collections::HashMap<String, Vec<WarmupTaskItem>> =
                     std::collections::HashMap::new();
 
@@ -1761,10 +2376,12 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                         let mut local_success = 0;
                         let mut warmed_account_id: Option<String> = None;
                         let item_count = items.len();
-                        for (idx, (id, email, series_key, model, token, pid, pct)) in
-                            items.into_iter().enumerate()
+                        for (
+                            idx,
+                            (id, email, series_key, model, token, pid, pct, weekly_history_keys),
+                        ) in items.into_iter().enumerate()
                         {
-                            let ok = warmup_model_directly(
+                            match warmup_model_directly_with_outcome(
                                 &token,
                                 &model,
                                 &pid,
@@ -1773,20 +2390,34 @@ pub async fn warm_up_all_accounts() -> Result<String, String> {
                                 Some(&id),
                                 false,
                             )
-                            .await;
-                            if ok {
-                                local_success += 1;
-                                if warmed_account_id.is_none() {
-                                    warmed_account_id = Some(id);
+                            .await
+                            {
+                                WarmupAttemptOutcome::Succeeded => {
+                                    local_success += 1;
+                                    if warmed_account_id.is_none() {
+                                        warmed_account_id = Some(id);
+                                    }
+                                    let ts = chrono::Utc::now().timestamp();
+                                    crate::modules::scheduler::record_warmup_history(
+                                        &format!("{}:{}:100", email, series_key),
+                                        ts,
+                                    );
+                                    crate::modules::scheduler::record_warmup_history(
+                                        &format!("{}:{}:100", email, model),
+                                        ts,
+                                    );
+                                    for key in &weekly_history_keys {
+                                        crate::modules::scheduler::record_warmup_history(key, ts);
+                                    }
                                 }
-                                crate::modules::scheduler::record_warmup_history(
-                                    &format!("{}:{}:100", email, series_key),
-                                    now_ts,
-                                );
-                                crate::modules::scheduler::record_warmup_history(
-                                    &format!("{}:{}:100", email, model),
-                                    now_ts,
-                                );
+                                WarmupAttemptOutcome::CircuitBreak => {
+                                    crate::modules::logger::log_warn(&format!(
+                                        "[Warmup] Circuit-breaking remaining model warmups for {} after 403/429 on {}",
+                                        email, model
+                                    ));
+                                    break;
+                                }
+                                WarmupAttemptOutcome::TransientFailure => {}
                             }
                             if idx + 1 < item_count {
                                 tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
@@ -1896,7 +2527,22 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
         }
     }
 
-    let models_to_warm = select_models_for_manual_warmup(&fresh_quota);
+    let (hide_unlisted_official_models, blocked_models) = config::load_app_config()
+        .map(|c| {
+            (
+                c.proxy.hide_unlisted_official_models,
+                c.proxy.blocked_models,
+            )
+        })
+        .unwrap_or((false, Vec::new()));
+    let screen_now_ts = chrono::Utc::now().timestamp();
+    let models_to_warm = select_models_for_manual_warmup_detailed(
+        &fresh_quota,
+        hide_unlisted_official_models,
+        &blocked_models,
+        &email,
+        screen_now_ts,
+    );
     if models_to_warm.is_empty() {
         return Ok("No warmup needed".to_string());
     }
@@ -1904,18 +2550,43 @@ pub async fn warm_up_account(account_id: &str) -> Result<String, String> {
     let total = models_to_warm.len();
     let mut succeeded = 0;
 
-    for (idx, (series_key, name, pct)) in models_to_warm.into_iter().enumerate() {
-        if warmup_model_directly(&token, &name, &pid, &email, pct, Some(account_id), true).await {
-            succeeded += 1;
-            let now_ts = chrono::Utc::now().timestamp();
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, series_key),
-                now_ts,
-            );
-            crate::modules::scheduler::record_warmup_history(
-                &format!("{}:{}:100", email, name),
-                now_ts,
-            );
+    for (idx, (series_key, name, pct, weekly_history_keys)) in
+        models_to_warm.into_iter().enumerate()
+    {
+        match warmup_model_directly_with_outcome(
+            &token,
+            &name,
+            &pid,
+            &email,
+            pct,
+            Some(account_id),
+            true,
+        )
+        .await
+        {
+            WarmupAttemptOutcome::Succeeded => {
+                succeeded += 1;
+                let now_ts = chrono::Utc::now().timestamp();
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, series_key),
+                    now_ts,
+                );
+                crate::modules::scheduler::record_warmup_history(
+                    &format!("{}:{}:100", email, name),
+                    now_ts,
+                );
+                for key in &weekly_history_keys {
+                    crate::modules::scheduler::record_warmup_history(key, now_ts);
+                }
+            }
+            WarmupAttemptOutcome::CircuitBreak => {
+                crate::modules::logger::log_warn(&format!(
+                    "[Warmup] Circuit-breaking remaining single-account warmups for {} after 403/429 on {}",
+                    email, name
+                ));
+                break;
+            }
+            WarmupAttemptOutcome::TransientFailure => {}
         }
         if idx + 1 < total {
             tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
@@ -2091,13 +2762,20 @@ fn parse_quota_summary_bucket(
     })
 }
 
+fn usable_model_reset(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && !chrono::DateTime::parse_from_rfc3339(value)
+            .is_ok_and(|time| time.timestamp() == 0 && time.timestamp_subsec_nanos() == 0)
+}
+
 fn model_quota_percentage(
     quota_info: Option<&crate::models::official_model::OfficialQuotaInfo>,
 ) -> Option<i32> {
     let qi = quota_info?;
     match qi.remaining_fraction {
         Some(fraction) => Some((fraction * 100.0).round() as i32),
-        None if qi.reset_time.as_deref().is_some_and(|s| !s.is_empty()) => Some(0),
+        None if qi.reset_time.as_deref().is_some_and(usable_model_reset) => Some(0),
         None => None,
     }
 }
@@ -2231,63 +2909,6 @@ mod tests {
         assert_eq!(
             graded,
             QUOTA_API_ENDPOINTS.len() + QUOTA_SUMMARY_ENDPOINTS.len()
-        );
-    }
-
-    #[test]
-    fn test_ban_probe_classifies_only_high_confidence_tos_403_as_banned() {
-        let tos = r#"{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION","domain":"cloudcode-pa.googleapis.com"}]}}"#;
-        match classify_ban_probe_response(403, tos) {
-            BanProbeOutcome::Banned(info) => {
-                assert_eq!(info.code, "TOS_VIOLATION");
-                assert!(info.message.to_lowercase().contains("terms of service"));
-            }
-            other => panic!("expected Banned, got {:?}", other),
-        }
-
-        // 数据面 2xx 且包含 candidates：账号未被 TOS 封禁，可作为解封权威依据。
-        assert_eq!(
-            classify_ban_probe_response(
-                200,
-                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#
-            ),
-            BanProbeOutcome::NotBanned
-        );
-
-        // 假 200（如代理报错页、空白页等）绝不作为解封依据，必须保持 Unknown。
-        assert_eq!(
-            classify_ban_probe_response(200, "{}"),
-            BanProbeOutcome::Unknown
-        );
-        assert_eq!(
-            classify_ban_probe_response(200, "<html>Proxy Error</html>"),
-            BanProbeOutcome::Unknown
-        );
-
-        // 验证挑战 / 区域限制 / 模型级权限拒绝一律 Unknown，绝不能据此封号或解封。
-        for body in [
-            r#"{"error":{"code":403,"message":"validation_required"}}"#,
-            r#"{"error":{"code":403,"message":"User location is not supported for the API use."}}"#,
-            r#"{"error":{"code":403,"message":"Model not found or not available for this account"}}"#,
-            r#"{"error":{"code":403,"message":"Permission denied for model gemini-3-pro"}}"#,
-        ] {
-            assert_eq!(
-                classify_ban_probe_response(403, body),
-                BanProbeOutcome::Unknown,
-                "403 without high-confidence TOS evidence must stay Unknown: {body}"
-            );
-        }
-        assert_eq!(
-            classify_ban_probe_response(429, "{}"),
-            BanProbeOutcome::Unknown
-        );
-        assert_eq!(
-            classify_ban_probe_response(500, "{}"),
-            BanProbeOutcome::Unknown
-        );
-        assert_eq!(
-            classify_ban_probe_response(400, "{}"),
-            BanProbeOutcome::Unknown
         );
     }
 
@@ -2541,35 +3162,5 @@ mod tests {
         forbidden_quota.is_forbidden = true;
         acc.quota = Some(forbidden_quota);
         assert!(!is_account_eligible_for_warmup(&acc, 1_700_000_000));
-    }
-
-    #[test]
-    fn test_select_models_for_manual_warmup_deduplicates_groups_and_tier_variants() {
-        let mut quota = QuotaData::new();
-        quota.subscription_tier = Some("PRO".into());
-        quota.quota_groups = Some(vec![
-            make_test_group("Gemini Models", "gemini-weekly"),
-            make_test_group("Claude and GPT models", "3p-weekly"),
-        ]);
-        quota.models = vec![
-            make_test_model_quota("gemini-2.5-pro", 100),
-            make_test_model_quota("gemini-2.5-flash", 100),
-            make_test_model_quota("gemini-3-pro-high", 100),
-            make_test_model_quota("gemini-2.5-flash-thinking", 100),
-            make_test_model_quota("claude-opus-4-6-thinking", 100),
-            make_test_model_quota("claude-sonnet-4-5", 100),
-            make_test_model_quota("gpt-oss-120b-medium", 100),
-            make_test_model_quota("gemini-4-argon-high", 100),
-        ];
-
-        let selected = select_models_for_manual_warmup(&quota);
-        assert_eq!(
-            selected.len(),
-            2,
-            "expected 1 model per quota group: {:?}",
-            selected
-        );
-        assert_eq!(selected[0].1, "gemini-2.5-flash");
-        assert_eq!(selected[1].1, "claude-sonnet-4-5");
     }
 }

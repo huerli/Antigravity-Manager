@@ -63,7 +63,7 @@ export async function authorizeAccount(
         await previous;
         signal.throwIfAborted();
         started = true;
-        const client = enterprise ? 'antigravity_gcp' : 'antigravity_enterprise';
+        const client = enterprise ? 'antigravity_gcp' : 'antigravity_auto';
         const url = await prepareOAuthUrl(client, proxy);
         signal.throwIfAborted();
         if (!url) throw new Error(i18n.t('accounts.add.oauth.error_no_url'));

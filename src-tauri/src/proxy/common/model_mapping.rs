@@ -179,6 +179,16 @@ pub fn parse_version_tuple(s: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+// Live Helium IDs omit the generation. Never synthesize a gemini-4- prefix.
+pub(crate) const HELIUM_TIERS: &[&str] = &["low", "medium", "high", "xhigh"];
+fn is_helium_model(id: &str) -> bool {
+    id == "gemini-helium"
+        || matches!(
+            id.strip_prefix("gemini-helium-"),
+            Some(tier) if HELIUM_TIERS.contains(&tier) || matches!(tier,"tiered-high" | "tiered-xhigh")
+        )
+}
+
 /// 核心基准线过滤器：严格遵循官方客户端当前展示的旗舰模型基准线，全面下线非模型列表展示的过时/内部模型
 /// 1. Gemini 4+ 系列：如 gemini-4-argon 及 high/medium/low 变体保留。
 /// 2. Gemini Flash 系列：基准线 3.8（>= 3.8 保留，淘汰 2.5 / 3.0 / 3.5 / 3.6 / 3.7 等历史过渡版本）；保留官方专用轻量级 3.1-flash-lite 与 3.5-flash-lite。
@@ -303,6 +313,10 @@ pub fn is_model_compliant_with_baseline(model: &str) -> bool {
         }
 
         return false;
+    }
+
+    if is_helium_model(m) {
+        return true;
     }
 
     // 6. Gemini 4+ 新一代代号模型（如 gemini-4-argon 及 high/medium/low）
@@ -430,13 +444,57 @@ pub(crate) async fn get_all_dynamic_models_with_options(
         }
     }
 
-    // 5. 应用官方基准线过滤，彻底剔除已淘汰的旧版模型与内部虚拟 ID
+    // 5. 应用官方基准线过滤，彻底剔除已淘汰的旧版模型与内部虚拟 ID，
+    //    并统一应用 #4358 模型策略过滤（hide_unlisted_official_models / blocked_models）。
     let mut sorted_ids: Vec<_> = model_ids
         .into_iter()
-        .filter(|id| custom_keys.contains(id) || is_model_compliant_with_baseline(id))
+        .filter(|id| {
+            (custom_keys.contains(id) || is_model_compliant_with_baseline(id))
+                && !is_model_blocked_by_policy(id)
+        })
         .collect();
     sorted_ids.sort();
     sorted_ids
+}
+
+/// [Issue #4358] 官方客户端 UI 未展示、仅后台/占位用途的已知模型前缀/ID 集合。
+pub(crate) fn is_unlisted_official_model(model_id: &str) -> bool {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let lower = lower.strip_prefix("models/").unwrap_or(&lower);
+    lower == "gemini-3.5-flash-lite" || lower.starts_with("model_placeholder_")
+}
+
+/// [Issue #4358] 纯函数策略判定，便于单测与多处复用。
+pub fn is_model_blocked_by_config(
+    model_id: &str,
+    hide_unlisted_official_models: bool,
+    blocked_models: &[String],
+) -> bool {
+    if hide_unlisted_official_models && is_unlisted_official_model(model_id) {
+        return true;
+    }
+    if blocked_models.is_empty() {
+        return false;
+    }
+    let normalized = model_id.trim().to_ascii_lowercase();
+    let normalized = normalized.strip_prefix("models/").unwrap_or(&normalized);
+    blocked_models.iter().any(|entry| {
+        let e = entry.trim().to_ascii_lowercase();
+        let e = e.strip_prefix("models/").unwrap_or(&e);
+        !e.is_empty() && e == normalized
+    })
+}
+
+/// [Issue #4358] 读取当前配置并判定模型是否被策略隐藏/禁止调用。
+pub fn is_model_blocked_by_policy(model_id: &str) -> bool {
+    let Some(cfg) = crate::modules::config::load_app_config().ok() else {
+        return false;
+    };
+    is_model_blocked_by_config(
+        model_id,
+        cfg.proxy.hide_unlisted_official_models,
+        &cfg.proxy.blocked_models,
+    )
 }
 
 /// 生图模型族变体归一化：剔除尺寸/分辨率/预览后缀，得到基底生图模型 ID。
@@ -1300,6 +1358,9 @@ fn extract_gemini_codename_with_version(model_name: &str) -> Option<(String, Str
 
 /// 从模型名中提取 Gemini 4+ 专属代号（如 `argon`、`hydrogen`、`carbon` 及未来同类代号）。
 pub fn extract_gemini4_codename(model_name: &str) -> Option<String> {
+    if is_helium_model(&model_name.trim().to_ascii_lowercase()) {
+        return Some("helium".to_string());
+    }
     extract_gemini_codename_with_version(model_name).map(|(_, code)| code)
 }
 
@@ -1371,6 +1432,10 @@ pub fn normalize_to_standard_id(model_name: &str) -> Option<String> {
     // 排除被标记禁用的变体条目（如 gemini-4-argon-disabled）
     if lower.contains("-disabled") || lower.ends_with("_disabled") {
         return None;
+    }
+
+    if is_helium_model(lower.trim()) {
+        return Some("gemini-helium".to_string());
     }
 
     // 0. Gemini 4+ 系列代号（如 carbon / argon / hydrogen 及未来新代号，所有档位变体均归一化为基底 ID）

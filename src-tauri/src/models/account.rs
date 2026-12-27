@@ -573,7 +573,76 @@ pub fn is_location_unsupported_error(error_text: &str) -> bool {
         || lower.contains("unsupported_location")
 }
 
+/// 判定是否属于上游端点级 / 内部网关型 403（如 Google Sandbox 的 ÜberProxy / Sandbox Service Lockdown）。
+/// 该类错误由端点访问控制或内部反向代理层触发，与 OAuth 账号本身状态无关，严禁触发账号封禁或模型冻结。
+pub fn is_non_account_endpoint_forbidden(error_text: &str) -> bool {
+    let trimmed = error_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+
+    if lower.contains("uberproxy")
+        || lower.contains("&uuml;berproxy")
+        || lower.contains("überproxy")
+        || lower.contains("sandbox service lockdown")
+        || lower.contains("go/service-lockdown")
+        || lower.contains("columbo403.corp.google.com")
+        || lower.contains("columbo403-link")
+        || lower.contains("acl_name=uberproxy")
+        || (lower.contains("error code 69") && lower.contains("sandbox"))
+    {
+        return true;
+    }
+
+    // 通用 HTML 网关错误页防线：Google 内部反代/沙箱锁定 HTML 错误页绝不作为 OAuth 账号封禁依据
+    let looks_like_html = lower.starts_with("<!doctype html") || lower.starts_with("<html");
+    looks_like_html
+        && (lower.contains("corp.google.com")
+            || lower.contains("google-internal")
+            || lower.contains("service-lockdown")
+            || (lower.contains("error 403") && lower.contains("google"))
+            || (lower.contains("403") && lower.contains("sandbox")))
+}
+
+/// 聚合守卫：判定 403 是否属于非账号级错误（出口地区限制 或 端点级/内部网关型 403）。
+/// 命中时不得污染账号状态、不得写入 `forbidden_models`、不得禁用账号。
+pub fn is_non_account_403_error(error_text: &str) -> bool {
+    is_html_error_page(error_text)
+        || is_location_unsupported_error(error_text)
+        || is_non_account_endpoint_forbidden(error_text)
+}
+
 pub const MODEL_FAMILIES: [&str; 7] = ["claude", "gpt", "gemini", "o1", "o3", "o4", "imagen"];
+
+pub(crate) fn is_html_error_page(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("<!doctype html") || lower.contains("<html") || lower.contains("</html>")
+}
+
+/// 词边界校验模型 token 是否属于指定模型家族。
+///
+/// 对短家族名（`o1`/`o3`/`o4`）仅接受 token 开头词边界匹配，避免 `columbo403-link`、`foo4-bar`
+/// 或 base64 片段被裸子串误识别为模型 ID。
+fn matches_model_family_token(token_lower: &str, family: &str) -> bool {
+    if token_lower == family {
+        return true;
+    }
+    let has_delim_prefix = token_lower.starts_with(family)
+        && token_lower[family.len()..]
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '-' | '_' | '.' | '@'));
+    if has_delim_prefix {
+        return true;
+    }
+    if family.len() <= 2 {
+        return false;
+    }
+    token_lower
+        .split(|c: char| matches!(c, '-' | '_' | '.' | '@'))
+        .any(|seg| seg == family)
+}
 
 /// 从任意文本 token 中清洗并提取有效的模型 ID。
 /// 支持处理 Google Vertex / Cloud Code 资源路径（如 `projects/.../models/gemini-3-pro`）。
@@ -599,20 +668,78 @@ pub(crate) fn clean_model_token(token: &str) -> Option<String> {
     if token.contains('@') {
         return None;
     }
-    // 大小写无关地校验是否包含已知模型家族
+    // 大小写无关地按词边界/合法前缀校验是否属于已知模型家族
     let token_lower = token.to_lowercase();
-    if MODEL_FAMILIES.iter().any(|f| token_lower.contains(f)) {
+    if MODEL_FAMILIES
+        .iter()
+        .any(|f| matches_model_family_token(&token_lower, f))
+    {
         return Some(token.to_string());
     }
     None
 }
 
+/// 校验持久化或待保留的 `forbidden_models` scope 是否为合法模型标识/家族名。
+///
+/// PR #4259 之前的旧版本可能将 ÜberProxy HTML ID（如 `"columbo403-link"`）或报错文本中的邮箱
+/// （如 `"gemini-code-assist-user-feedback@google.com"`）持久化写入 `forbidden_models`。
+/// 该守卫仅识别并剔除绝对不可能是合法模型/家族的脏数据，真实模型级 403（如 `gemini-4-hydrogen`、
+/// `claude-3-5-sonnet`、`claude`、`o4-mini`、`gpt-oss-120b`、`imagen` 等）保持完整不受影响。
+pub(crate) fn is_valid_forbidden_model_scope(scope: &str) -> bool {
+    let trimmed = scope.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    clean_model_token(trimmed).is_some_and(|cleaned| cleaned.eq_ignore_ascii_case(trimmed))
+}
+
+/// 原地清理账号 JSON 对象中的无效 `forbidden_models` 条目，仅修改 `forbidden_models` 字段以保留并发更新。
+/// 返回 `true` 表示字段发生了实际清理。
+pub(crate) fn sanitize_forbidden_models_in_json(doc: &mut serde_json::Value) -> bool {
+    let Some(obj) = doc.as_object_mut() else {
+        return false;
+    };
+    let Some(arr) = obj.get("forbidden_models").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if arr.is_empty() {
+        return false;
+    }
+    let original_len = arr.len();
+    let mut seen = HashSet::new();
+    let cleaned: Vec<String> = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|s| is_valid_forbidden_model_scope(s))
+        .filter(|s| seen.insert((*s).to_string()))
+        .map(str::to_string)
+        .collect();
+    if cleaned.len() == original_len {
+        return false;
+    }
+    if cleaned.is_empty() {
+        obj.remove("forbidden_models");
+    } else {
+        obj.insert("forbidden_models".to_string(), serde_json::json!(cleaned));
+    }
+    true
+}
+
 /// 从 403/禁用原因中提取可冻结的具体模型 scope。
 ///
-/// 只有能明确指向模型家族或模型 token 时才返回 Some；区域/验证/配额项目等
-/// 账号级限制返回 None，避免把整号 403 误记成模型级。
+/// 只有能明确指向模型家族或模型 token 时才返回 Some；区域/验证/配额项目/端点 HTML 网关错误等
+/// 非模型级限制返回 None，避免把整号或端点 403 误记成模型级。
 pub(crate) fn forbidden_model_scope(reason: &str) -> Option<String> {
-    let lower = reason.to_lowercase();
+    let trimmed = reason.trim();
+    if is_non_account_403_error(trimmed) {
+        return None;
+    }
+
+    let lower = trimmed.to_lowercase();
     if lower.contains("validation_required")
         || lower.contains("challenge")
         || lower.contains("verify your account")
@@ -663,9 +790,27 @@ pub(crate) fn forbidden_model_scope(reason: &str) -> Option<String> {
         }
     }
 
-    // 3. 只有纯家族名时按家族冻结
+    // 3. Family-only scopes require an explicit denial next to the family name.
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
     for family in MODEL_FAMILIES {
-        if lower.contains(family) {
+        let family_access_denied =
+            words.windows(3).any(|window| {
+                window[0] == family && window[1] == "access" && window[2] == "denied"
+            }) || words.windows(4).any(|window| {
+                window[0] == "access"
+                    && window[1] == "to"
+                    && window[2] == family
+                    && window[3] == "denied"
+            }) || words
+                .windows(5)
+                .any(|window| window == ["not", "authorized", "to", "access", family])
+                || words
+                    .windows(6)
+                    .any(|window| window == ["do", "not", "have", "access", "to", family]);
+        if family_access_denied {
             return Some(family.to_string());
         }
     }
@@ -738,6 +883,20 @@ pub(crate) fn is_model_forbidden_by_scopes(model: &str, scopes: &HashSet<String>
     scopes.iter().any(|scope| model_scope_matches(scope, model))
 }
 
+/// 最近一次数据面推理探针的结论。
+///
+/// `Unknown` 只表示本次无法判断，绝不等同于健康；账号锁仍由 `banned` /
+/// `validation_blocked` / `quota.is_forbidden` 独立表达。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountProbeState {
+    Healthy,
+    ValidationRequired,
+    Banned,
+    #[default]
+    Unknown,
+}
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -801,12 +960,18 @@ pub struct Account {
     /// Temporary live upstream throttles observed from actual generation requests.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub live_limited_models: HashMap<String, LiveLimitStatus>,
-    /// [NEW] 403 验证阻止状态 (VALIDATION_REQUIRED)
+    /// 账号级验证阻断状态。只有权威推理探针成功或用户显式解除才能清除。
     #[serde(default)]
     pub validation_blocked: bool,
-    /// [NEW] 验证阻止截止时间戳
+    /// 验证锁的自动重探冷却截止时间，不再表示账号会自动恢复。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_blocked_until: Option<i64>,
+    /// 最近一次观察到验证挑战的时间，用于诊断展示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_blocked_at: Option<i64>,
+    /// 账号级验证/封禁锁版本；每次新增或更新系统锁时递增，用于拒绝旧探针解锁并发新增的锁。
+    #[serde(default)]
+    pub system_lock_revision: u64,
     /// [NEW] 验证阻止原因
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_blocked_reason: Option<String>,
@@ -831,9 +996,12 @@ pub struct Account {
     /// 封禁申诉链接（若上游提供）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ban_appeal_url: Option<String>,
-    /// 上次执行数据面封禁探针的时间戳
+    /// 上次执行数据面推理探针的时间戳（无论成功、失败或结果未知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ban_probed_at: Option<i64>,
+    /// 最近一次数据面推理探针结论；旧账号缺失时按未知处理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_state: Option<AccountProbeState>,
     pub created_at: i64,
     pub last_used: i64,
     /// 绑定的代理 ID (None = 使用全局代理池)
@@ -879,8 +1047,11 @@ impl Account {
             live_limited_models: HashMap::new(),
             validation_blocked: false,
             validation_blocked_until: None,
+            validation_blocked_at: None,
+            system_lock_revision: 0,
             validation_blocked_reason: None,
             validation_url: None,
+            probe_state: None,
             banned: false,
             banned_code: None,
             banned_reason: None,
@@ -925,19 +1096,46 @@ impl Account {
         is_model_forbidden_by_scopes(model, &self.forbidden_models)
     }
 
-    /// 验证锁是否仍在有效窗口内。
-    /// - 若有明确截止时间，以 `until > now` 为准；
-    /// - 若 `until == 0` 或缺失（人工验证挑战），在 `last_used` 24 小时内按生效处理，超过 24 小时自动兜底失效防永久死锁。
-    pub fn is_validation_block_active(&self, now: i64) -> bool {
-        if !self.validation_blocked {
-            return false;
-        }
-        match self.validation_blocked_until {
-            Some(0) | None => {
-                let age = now.saturating_sub(self.last_used);
-                age < 86400
+    /// 清理 `forbidden_models` 中绝对无效的非模型垃圾条目（如旧版本遗留的 `"columbo403-link"`），
+    /// 保留所有合法模型与家族级 403 锁定。返回被移除的条目列表（已排序）。
+    pub(crate) fn sanitize_forbidden_models(&mut self) -> Vec<String> {
+        let mut removed = Vec::new();
+        self.forbidden_models.retain(|scope| {
+            if is_valid_forbidden_model_scope(scope) {
+                true
+            } else {
+                removed.push(scope.clone());
+                false
             }
-            Some(until) => until > now,
+        });
+        removed.sort();
+        removed
+    }
+
+    /// 验证锁是否生效。
+    ///
+    /// `validation_blocked_until` 只是自动重探冷却时间，不能作为恢复依据；
+    /// 只有权威推理探针成功或用户显式解除才能清除验证锁。
+    pub fn is_validation_block_active(&self, _now: i64) -> bool {
+        self.validation_blocked
+    }
+
+    /// 验证锁是否已过自动重探冷却期（仍保持阻断，仅允许再次探测）。
+    pub fn is_validation_reprobe_due(&self, now: i64) -> bool {
+        self.validation_blocked
+            && self
+                .validation_blocked_until
+                .map_or(true, |until| until <= now)
+    }
+
+    /// 合并一次探针观测；旧观测不能覆盖并发期间更新的结论。
+    pub fn merge_probe_observation(&mut self, observed_at: i64, state: AccountProbeState) {
+        if self
+            .last_ban_probed_at
+            .is_none_or(|previous| observed_at >= previous)
+        {
+            self.last_ban_probed_at = Some(observed_at);
+            self.probe_state = Some(state);
         }
     }
 
@@ -1111,6 +1309,7 @@ impl Account {
         // `clear_account_forbidden_and_validation` 才能解除。
         //
         // 关键防护：即使当前账号碰巧有 validation 锁，既有的 hard 403 / banned 锁也绝对不能被压制遗失。
+        let had_validation_lock = self.validation_blocked;
         let had_hard_lock = self.banned
             || (self.quota.as_ref().is_some_and(|existing| {
                 existing.is_forbidden
@@ -1121,6 +1320,17 @@ impl Account {
                 && self.proxy_disabled_reason.as_deref().is_some_and(|reason| {
                     classify_lock_reason(reason) == AccountLockKind::HardForbidden
                 }));
+
+        // 配额 200 不是验证恢复证据。即使验证重探冷却已过，也必须保留阻断，
+        // 直到数据面探针明确成功或用户显式解除。
+        if had_validation_lock && !had_hard_lock {
+            quota.is_forbidden = true;
+            quota.forbidden_reason = Some(
+                self.validation_blocked_reason
+                    .clone()
+                    .unwrap_or_else(|| "VALIDATION_REQUIRED".to_string()),
+            );
+        }
 
         if had_hard_lock {
             quota.is_forbidden = true;

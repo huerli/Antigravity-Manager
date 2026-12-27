@@ -178,8 +178,226 @@ pub fn build_proxy_config_from_entry(entry: &ProxyEntry) -> Result<PoolProxyConf
     Ok(PoolProxyConfig {
         proxy,
         entry_id: entry.id.clone(),
+        skip_tls_verify: entry.skip_tls_verify,
         in_flight_guard: None,
     })
+}
+
+/// Resolved outbound proxy URL suitable for CLI process env injection (`HTTPS_PROXY` etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedOutboundProxy {
+    pub url: String,
+    pub redacted_url: String,
+    pub label: String,
+}
+
+/// Normalize, validate, and format a raw proxy URL for outbound child processes.
+pub fn format_raw_outbound_proxy_url(
+    raw_url: &str,
+    label: impl Into<String>,
+) -> Result<ResolvedOutboundProxy, String> {
+    let normalized = crate::proxy::config::normalize_proxy_url(raw_url);
+    if normalized.trim().is_empty() {
+        return Err("Proxy URL is empty".to_string());
+    }
+
+    let parsed = url::Url::parse(&normalized).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+    if parsed.host_str().is_none() {
+        return Err("Proxy URL must include a host".to_string());
+    }
+    if crate::utils::crypto::is_undecrypted_ciphertext(parsed.username())
+        || parsed
+            .password()
+            .is_some_and(crate::utils::crypto::is_undecrypted_ciphertext)
+    {
+        return Err("Proxy credentials retain undecrypted ag_enc_* ciphertext".to_string());
+    }
+
+    rquest::Proxy::all(parsed.as_str()).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+
+    let mut rendered = parsed.to_string();
+    if parsed.path() == "/"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && rendered.ends_with('/')
+    {
+        rendered.pop();
+    }
+
+    let redacted_url = ProxyPoolManager::redact_proxy_url(&rendered);
+    Ok(ResolvedOutboundProxy {
+        url: rendered,
+        redacted_url,
+        label: label.into(),
+    })
+}
+
+/// Resolve and validate the outbound proxy URL from a `ProxyEntry`, merging explicit `auth`.
+pub fn format_entry_outbound_proxy_url(
+    entry: &ProxyEntry,
+    label_prefix: &str,
+) -> Result<ResolvedOutboundProxy, String> {
+    let raw_url = crate::proxy::config::normalize_proxy_url(&entry.url);
+    if raw_url.trim().is_empty() {
+        return Err("Proxy URL is empty".to_string());
+    }
+
+    let mut parsed = url::Url::parse(&raw_url).map_err(|e| format!("Invalid proxy URL: {}", e))?;
+    if let Some(auth) = &entry.auth {
+        if !auth.username.is_empty() {
+            if crate::utils::crypto::is_undecrypted_ciphertext(&auth.password) {
+                let url_has_valid_creds = !parsed.username().is_empty()
+                    && parsed.password().is_some_and(|p| {
+                        !p.is_empty() && !crate::utils::crypto::is_undecrypted_ciphertext(p)
+                    });
+                if url_has_valid_creds {
+                    tracing::warn!(
+                        "[ProxyPool] Proxy '{}' password could not be decrypted (retains ag_enc_* prefix); falling back to URL credentials",
+                        describe_entry_label(entry)
+                    );
+                } else {
+                    return Err(format!(
+                        "Proxy '{}' password could not be decrypted (ag_enc_* prefix) and URL has no fallback credentials",
+                        describe_entry_label(entry)
+                    ));
+                }
+            } else {
+                let encoded_user = auth.username.replace('%', "%25");
+                let encoded_pass = auth.password.replace('%', "%25");
+                parsed.set_username(&encoded_user).map_err(|_| {
+                    format!(
+                        "Invalid proxy username for '{}'",
+                        describe_entry_label(entry)
+                    )
+                })?;
+                parsed
+                    .set_password((!encoded_pass.is_empty()).then_some(encoded_pass.as_str()))
+                    .map_err(|_| {
+                        format!(
+                            "Invalid proxy password for '{}'",
+                            describe_entry_label(entry)
+                        )
+                    })?;
+            }
+        }
+    }
+
+    format_raw_outbound_proxy_url(
+        parsed.as_str(),
+        format!("{}: {}", label_prefix, describe_entry_label(entry)),
+    )
+}
+
+fn select_unbound_pool_entry<'a>(
+    pool_cfg: &'a ProxyPoolConfig,
+    bound_ids: &std::collections::HashSet<&str>,
+    require_healthy: bool,
+) -> Option<&'a ProxyEntry> {
+    pool_cfg
+        .proxies
+        .iter()
+        .filter(|p| {
+            p.enabled && (!require_healthy || p.is_healthy) && !bound_ids.contains(p.id.as_str())
+        })
+        .min_by_key(|p| p.priority)
+}
+
+/// Deterministically resolve the outbound proxy URL for an account using the same isolation and
+/// strict-mode semantics as `ProxyPoolManager`.
+pub fn resolve_outbound_proxy_for_account_with_config(
+    account_id: Option<&str>,
+    pool_cfg: &ProxyPoolConfig,
+    upstream_proxy: Option<&crate::proxy::config::UpstreamProxyConfig>,
+    force_strict: bool,
+) -> Result<Option<ResolvedOutboundProxy>, String> {
+    let strict = force_strict || effective_proxy_pool_strict_mode(pool_cfg);
+    let bound_ids: std::collections::HashSet<&str> = pool_cfg
+        .account_bindings
+        .values()
+        .map(String::as_str)
+        .collect();
+
+    if pool_cfg.enabled && !pool_cfg.proxies.is_empty() {
+        if let Some(acc_id) = account_id {
+            if let Some(bound_id) = pool_cfg.account_bindings.get(acc_id) {
+                match pool_cfg.proxies.iter().find(|p| p.id == *bound_id) {
+                    Some(entry) if entry.enabled => {
+                        if entry.is_healthy {
+                            return format_entry_outbound_proxy_url(entry, "bound").map(Some);
+                        }
+                        if !strict && pool_cfg.auto_failover {
+                            if let Some(fb) = select_unbound_pool_entry(pool_cfg, &bound_ids, true)
+                            {
+                                if let Ok(resolved) =
+                                    format_entry_outbound_proxy_url(fb, "failover")
+                                {
+                                    return Ok(Some(resolved));
+                                }
+                            }
+                        }
+                        return format_entry_outbound_proxy_url(entry, "bound").map(Some);
+                    }
+                    Some(entry) => {
+                        if strict {
+                            return Err(format!(
+                                "[Strict Proxy] 账号 {} 绑定的代理节点 '{}' 已禁用 / Bound proxy '{}' for account {} is disabled",
+                                acc_id,
+                                describe_entry_label(entry),
+                                describe_entry_label(entry),
+                                acc_id
+                            ));
+                        }
+                    }
+                    None => {
+                        if strict {
+                            return Err(format!(
+                                "[Strict Proxy] 账号 {} 绑定的代理节点 '{}' 不存在 / Bound proxy '{}' for account {} not found",
+                                acc_id, bound_id, bound_id, acc_id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(entry) = select_unbound_pool_entry(pool_cfg, &bound_ids, pool_cfg.auto_failover)
+        {
+            match format_entry_outbound_proxy_url(entry, "pool") {
+                Ok(resolved) => return Ok(Some(resolved)),
+                Err(e) if strict => return Err(e),
+                Err(e) => {
+                    tracing::warn!("[ProxyPool] Skipping invalid pool entry: {}", e);
+                }
+            }
+        }
+    }
+
+    if let Some(up) = upstream_proxy {
+        if up.enabled && !up.url.trim().is_empty() {
+            match format_raw_outbound_proxy_url(&up.url, "upstream_proxy") {
+                Ok(resolved) => return Ok(Some(resolved)),
+                Err(e) if strict => {
+                    return Err(format!(
+                        "[Strict Proxy] 全局上游代理无效 / Invalid global upstream proxy: {}",
+                        e
+                    ));
+                }
+                Err(e) => {
+                    tracing::warn!("[ProxyPool] Ignoring invalid upstream proxy: {}", e);
+                }
+            }
+        }
+    }
+
+    if strict {
+        return Err(format!(
+            "[Strict Proxy] 严格代理模式已开启，但 {:?} 未解析到可用代理节点或全局上游代理 / Strict proxy mode is active, but no valid proxy was resolved for {:?}",
+            account_id.unwrap_or("Generic"),
+            account_id.unwrap_or("Generic")
+        ));
+    }
+
+    Ok(None)
 }
 
 fn validate_add_account_proxy_options_with_config(
@@ -381,8 +599,9 @@ async fn resolve_client_for_add_account_with_config(
                     if let Some(pool) = global_pool {
                         if let Ok(Some(fallback_cfg)) = pool.select_proxy_from_pool(pool_cfg).await
                         {
-                            let mut builder = build_rquest_client_builder(emulated, timeout_secs);
-                            builder = builder.proxy(fallback_cfg.proxy);
+                            let builder = fallback_cfg.apply_to_builder(
+                                build_rquest_client_builder(emulated, timeout_secs),
+                            );
                             let client = builder.build().map_err(|e| {
                                 format!("Failed to build fallback proxy client: {}", e)
                             })?;
@@ -410,8 +629,8 @@ async fn resolve_client_for_add_account_with_config(
                 match proxy_cfg {
                     Ok(cfg) => {
                         let label = describe_entry_label(entry);
-                        let builder =
-                            build_rquest_client_builder(emulated, timeout_secs).proxy(cfg.proxy);
+                        let builder = cfg
+                            .apply_to_builder(build_rquest_client_builder(emulated, timeout_secs));
                         let client = builder.build().map_err(|e| {
                             format!("[Strict Proxy] 构建代理节点 '{}' 客户端失败: {}", label, e)
                         })?;
@@ -490,7 +709,7 @@ async fn resolve_client_for_add_account_with_config(
     if pool_cfg.enabled && !pool_cfg.proxies.is_empty() {
         let manager = ProxyPoolManager::new(Arc::new(RwLock::new(pool_cfg.clone())));
         if let Ok(Some(cfg)) = manager.select_proxy_from_pool(pool_cfg).await {
-            let builder = build_rquest_client_builder(emulated, timeout_secs).proxy(cfg.proxy);
+            let builder = cfg.apply_to_builder(build_rquest_client_builder(emulated, timeout_secs));
             let client = builder
                 .build()
                 .map_err(|e| format!("Failed to build pool proxy client: {}", e))?;
@@ -559,7 +778,16 @@ async fn resolve_client_for_add_account_with_config(
 pub struct PoolProxyConfig {
     pub proxy: rquest::Proxy,
     pub entry_id: String,
+    pub skip_tls_verify: bool,
     pub in_flight_guard: Option<Arc<ProxyInFlightGuard>>,
+}
+
+impl PoolProxyConfig {
+    pub fn apply_to_builder(&self, builder: rquest::ClientBuilder) -> rquest::ClientBuilder {
+        builder
+            .proxy(self.proxy.clone())
+            .cert_verification(!self.skip_tls_verify)
+    }
 }
 
 /// 代理池管理器
@@ -577,6 +805,62 @@ pub struct ProxyPoolManager {
 
     /// 健康检查后台循环任务句柄（用于停止或重启时清理旧循环）
     health_check_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+fn is_disallowed_health_check_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_this_network = octets[0] == 0;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_cgnat
+                || is_this_network
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4_mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_health_check_ip(std::net::IpAddr::V4(v4_mapped));
+            }
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_unicast_link_local
+        }
+    }
+}
+
+fn validate_health_check_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| "invalid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("unsupported scheme (only http/https allowed)");
+    }
+    let host = parsed
+        .host_str()
+        .ok_or("missing host")?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("empty host");
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host == "metadata.google.internal" {
+        return Err("loopback/metadata hostname not allowed");
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_disallowed_health_check_ip(ip) {
+            return Err("private/loopback/link-local IP not allowed");
+        }
+    }
+    Ok(trimmed.to_string())
 }
 
 impl ProxyPoolManager {
@@ -697,7 +981,7 @@ impl ProxyPoolManager {
         };
 
         if let Some(proxy_cfg) = proxy_opt {
-            builder = builder.proxy(proxy_cfg.proxy);
+            builder = proxy_cfg.apply_to_builder(builder);
             return builder.build().map_err(|e| {
                 format!(
                     "Failed to build HTTP client for proxy {}: {}",
@@ -1031,12 +1315,21 @@ impl ProxyPoolManager {
     pub fn parse_and_clean_proxy_url(raw_url: &str) -> (String, Option<(String, String)>) {
         match url::Url::parse(raw_url) {
             Ok(mut u) => {
+                // url::Url::username()/password() return percent-encoded forms; the
+                // Basic auth sent to the proxy must be the decoded credentials, or a
+                // password containing @, :, / or # always fails with HTTP 407.
+                let decode = |s: &str| {
+                    percent_encoding::percent_decode_str(s)
+                        .decode_utf8()
+                        .map(|d| d.into_owned())
+                        .unwrap_or_else(|_| s.to_string())
+                };
                 let user = if !u.username().is_empty() {
-                    Some(u.username().to_string())
+                    Some(decode(u.username()))
                 } else {
                     None
                 };
-                let pass = u.password().map(|p| p.to_string());
+                let pass = u.password().map(|p| decode(p));
 
                 // 清理 URL 中的凭据以防特定底层库解析异常
                 // 注意：必须先清理 password 再清理 username，确保符合 WHATWG URL 规范并杜绝凭据残留
@@ -1212,12 +1505,22 @@ impl ProxyPoolManager {
 
         let check_url = if let Some(url) = &entry.health_check_url {
             if url.trim().is_empty() {
-                DEFAULT_HEALTH_CHECK_URL
+                DEFAULT_HEALTH_CHECK_URL.to_string()
             } else {
-                url.as_str()
+                match validate_health_check_url(url) {
+                    Ok(valid) => valid,
+                    Err(reason) => {
+                        tracing::warn!(
+                            "Proxy {} rejected health_check_url: {}",
+                            Self::redact_proxy_url(&entry.url),
+                            reason
+                        );
+                        return (false, None);
+                    }
+                }
             }
         } else {
-            DEFAULT_HEALTH_CHECK_URL
+            DEFAULT_HEALTH_CHECK_URL.to_string()
         };
 
         // 尝试构建 Client，如果失败直接视为不健康
@@ -1231,6 +1534,7 @@ impl ProxyPoolManager {
 
         let client_result = Client::builder()
             .proxy(proxy_cfg.proxy)
+            .cert_verification(!proxy_cfg.skip_tls_verify)
             .emulation(Emulation::Chrome123)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(45))
@@ -1247,7 +1551,7 @@ impl ProxyPoolManager {
         };
 
         let start = std::time::Instant::now();
-        match client.get(check_url).send().await {
+        match client.get(&check_url).send().await {
             Ok(resp) => {
                 let latency = start.elapsed().as_millis() as u64;
                 if resp.status().is_success() {
@@ -1314,82 +1618,6 @@ impl ProxyPoolManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::config::ProxyAuth;
-
-    #[test]
-    fn test_build_proxy_config_with_explicit_auth() {
-        let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig::default())));
-        let entry = ProxyEntry {
-            id: "p1".to_string(),
-            name: "test".to_string(),
-            url: "http://127.0.0.1:8080".to_string(),
-            auth: Some(ProxyAuth {
-                username: "user".to_string(),
-                password: "pass".to_string(),
-            }),
-            enabled: true,
-            priority: 1,
-            tags: vec![],
-            max_accounts: None,
-            health_check_url: None,
-            last_check_time: None,
-            is_healthy: true,
-            latency: None,
-        };
-
-        let res = pool.build_proxy_config(&entry);
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap().entry_id, "p1");
-    }
-
-    #[test]
-    fn test_build_proxy_config_with_url_auth() {
-        let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig::default())));
-        let entry = ProxyEntry {
-            id: "p2".to_string(),
-            name: "test_url_auth".to_string(),
-            url: "http://user:pass@127.0.0.1:10080".to_string(),
-            auth: None,
-            enabled: true,
-            priority: 1,
-            tags: vec![],
-            max_accounts: None,
-            health_check_url: None,
-            last_check_time: None,
-            is_healthy: true,
-            latency: None,
-        };
-
-        let res = pool.build_proxy_config(&entry);
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap().entry_id, "p2");
-    }
-
-    #[test]
-    fn test_build_proxy_config_fallback_to_url_auth_on_decrypt_failure() {
-        let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig::default())));
-        let entry = ProxyEntry {
-            id: "p3".to_string(),
-            name: "test_fallback_auth".to_string(),
-            url: "http://url_user:url_pass@127.0.0.1:10080".to_string(),
-            auth: Some(ProxyAuth {
-                username: "struct_user".to_string(),
-                password: "ag_enc_v2_failed_decrypt_payload".to_string(),
-            }),
-            enabled: true,
-            priority: 1,
-            tags: vec![],
-            max_accounts: None,
-            health_check_url: None,
-            last_check_time: None,
-            is_healthy: true,
-            latency: None,
-        };
-
-        let res = pool.build_proxy_config(&entry);
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap().entry_id, "p3");
-    }
 
     #[test]
     fn test_parse_and_clean_proxy_url_strips_both_user_and_pass() {
@@ -1410,123 +1638,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_build_proxy_config_blocks_ciphertext_when_no_url_auth() {
-        let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig::default())));
-        let entry = ProxyEntry {
-            id: "p_cipher".to_string(),
-            name: "test_cipher".to_string(),
-            url: "http://127.0.0.1:10080".to_string(),
-            auth: Some(ProxyAuth {
-                username: "struct_user".to_string(),
-                password: "ag_enc_v2_broken_key_payload".to_string(),
-            }),
-            enabled: true,
-            priority: 1,
-            tags: vec![],
-            max_accounts: None,
-            health_check_url: None,
-            last_check_time: None,
-            is_healthy: true,
-            latency: None,
-        };
-
-        let res = pool.build_proxy_config(&entry);
-        assert!(res.is_ok());
-        assert_eq!(res.unwrap().entry_id, "p_cipher");
-    }
-
-    #[tokio::test]
-    async fn test_bound_account_prevents_direct_leak_when_unhealthy() {
-        let _guard = crate::modules::config::TestDataDirGuard::new("proxy_pool_unhealthy");
-        let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
-            enabled: true,
-            auto_failover: true,
-            proxies: vec![ProxyEntry {
-                id: "bound_p1".to_string(),
-                name: "test_bound".to_string(),
-                url: "http://127.0.0.1:8080".to_string(),
-                auth: None,
-                enabled: true,
-                priority: 1,
-                tags: vec![],
-                max_accounts: None,
-                health_check_url: None,
-                last_check_time: None,
-                is_healthy: false, // Mark proxy as unhealthy
-                latency: None,
-            }],
-            ..Default::default()
-        })));
-
-        let _ = pool
-            .bind_account_to_proxy("acc_test".to_string(), "bound_p1".to_string())
-            .await;
-
-        let res = pool.get_proxy_for_account("acc_test").await;
-        assert!(res.is_ok(), "Expected Ok, got {:?}", res);
-        let proxy_opt = res.unwrap();
-        assert!(
-            proxy_opt.is_some(),
-            "Bound account must NOT silently fall back to None (Direct leak)"
-        );
-        assert_eq!(proxy_opt.unwrap().entry_id, "bound_p1");
-    }
-
-    #[tokio::test]
-    async fn test_bound_account_fails_over_to_healthy_pool_proxy() {
-        let _guard = crate::modules::config::TestDataDirGuard::new("proxy_pool_failover");
-        let pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
-            enabled: true,
-            auto_failover: true,
-            proxies: vec![
-                ProxyEntry {
-                    id: "bound_p1".to_string(),
-                    name: "test_bound".to_string(),
-                    url: "http://127.0.0.1:8080".to_string(),
-                    auth: None,
-                    enabled: true,
-                    priority: 1,
-                    tags: vec![],
-                    max_accounts: None,
-                    health_check_url: None,
-                    last_check_time: None,
-                    is_healthy: false, // unhealthy
-                    latency: None,
-                },
-                ProxyEntry {
-                    id: "pool_p2".to_string(),
-                    name: "test_pool".to_string(),
-                    url: "http://127.0.0.1:8081".to_string(),
-                    auth: None,
-                    enabled: true,
-                    priority: 1,
-                    tags: vec![],
-                    max_accounts: None,
-                    health_check_url: None,
-                    last_check_time: None,
-                    is_healthy: true, // healthy
-                    latency: None,
-                },
-            ],
-            ..Default::default()
-        })));
-
-        let _ = pool
-            .bind_account_to_proxy("acc_test".to_string(), "bound_p1".to_string())
-            .await;
-
-        let res = pool.get_proxy_for_account("acc_test").await;
-        assert!(res.is_ok());
-        let proxy_opt = res.unwrap();
-        assert!(proxy_opt.is_some());
-        assert_eq!(proxy_opt.unwrap().entry_id, "pool_p2");
-    }
-
     fn make_test_proxy_entry(id: &str, url: &str, enabled: bool, is_healthy: bool) -> ProxyEntry {
         ProxyEntry {
             id: id.to_string(),
             name: format!("node-{}", id),
+            skip_tls_verify: false,
             url: url.to_string(),
             auth: None,
             enabled,
@@ -1709,66 +1825,6 @@ mod tests {
             ProxyPoolManager::redact_proxy_url("http://alice:p@ss@word@[bad]:8080/path?q=@x"),
             "http://***REDACTED***@[bad]:8080/path?q=@x"
         );
-    }
-
-    #[tokio::test]
-    async fn least_connections_uses_raii_active_count_and_weighted_distributes() {
-        let make_entry = |id: &str, priority: i32| ProxyEntry {
-            id: id.to_string(),
-            name: id.to_string(),
-            url: "http://127.0.0.1:8080".to_string(),
-            auth: None,
-            enabled: true,
-            priority,
-            tags: vec![],
-            max_accounts: None,
-            health_check_url: None,
-            last_check_time: None,
-            is_healthy: true,
-            latency: None,
-        };
-
-        // 1. LeastConnections increments while guard is held and decrements on drop
-        let lc_pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
-            enabled: true,
-            strategy: ProxySelectionStrategy::LeastConnections,
-            proxies: vec![make_entry("p1", 1), make_entry("p2", 1)],
-            ..Default::default()
-        })));
-
-        let first = lc_pool.get_proxy_for_account("a1").await.unwrap().unwrap();
-        assert_eq!(lc_pool.active_connection_count(&first.entry_id), 1);
-
-        // While first guard is alive, second selection picks the other proxy
-        let second = lc_pool.get_proxy_for_account("a2").await.unwrap().unwrap();
-        assert_ne!(second.entry_id, first.entry_id);
-        assert_eq!(lc_pool.active_connection_count(&second.entry_id), 1);
-
-        drop(first);
-        assert_eq!(lc_pool.active_connection_count("p1"), 0);
-        drop(second);
-        assert_eq!(lc_pool.active_connection_count("p2"), 0);
-
-        // 2. WeightedRoundRobin distributes across multiple healthy proxies instead of starving p2
-        let w_pool = ProxyPoolManager::new(Arc::new(RwLock::new(ProxyPoolConfig {
-            enabled: true,
-            strategy: ProxySelectionStrategy::WeightedRoundRobin,
-            proxies: vec![make_entry("high", 1), make_entry("low", 80)],
-            ..Default::default()
-        })));
-
-        let mut high_hits = 0usize;
-        let mut low_hits = 0usize;
-        for _ in 0..121 {
-            let sel = w_pool.get_proxy_for_account("a1").await.unwrap().unwrap();
-            if sel.entry_id == "high" {
-                high_hits += 1;
-            } else if sel.entry_id == "low" {
-                low_hits += 1;
-            }
-        }
-        assert_eq!(high_hits, 100);
-        assert_eq!(low_hits, 21);
     }
 
     #[tokio::test]

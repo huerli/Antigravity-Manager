@@ -235,10 +235,13 @@ impl RequestRetryState {
             RotationDecision::Rotate => TerminalNextStep::Rotate,
             RotationDecision::Stop => TerminalNextStep::Stop,
         };
+        let is_non_account_endpoint_403 = status_code == 403
+            && crate::models::account::is_non_account_endpoint_forbidden(error_text);
         HttpRetryPlan {
             strategy,
             next,
-            abandon_sticky_account: next != TerminalNextStep::RetrySameAccount
+            abandon_sticky_account: !is_non_account_endpoint_403
+                && next != TerminalNextStep::RetrySameAccount
                 && classification.abandons_sticky_account(),
         }
     }

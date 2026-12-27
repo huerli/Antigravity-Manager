@@ -1657,86 +1657,89 @@ pub async fn monitor_middleware(
 
             // Parse and consolidate stream data into readable format only when logging capture is enabled
             if capture_stream_body {
-            if let Ok(full_response) = std::str::from_utf8(&all_stream_data) {
-                let mut thinking_content = String::new();
-                let mut response_content = String::new();
-                let mut thinking_signature = String::new();
-                let mut tool_calls: Vec<Value> = Vec::new();
-                let mut cached_tokens: Option<u32> = None;
-                let mut reasoning_tokens: Option<u32> = None;
+                if let Ok(full_response) = std::str::from_utf8(&all_stream_data) {
+                    let mut thinking_content = String::new();
+                    let mut response_content = String::new();
+                    let mut thinking_signature = String::new();
+                    let mut tool_calls: Vec<Value> = Vec::new();
+                    let mut cached_tokens: Option<u32> = None;
+                    let mut reasoning_tokens: Option<u32> = None;
 
-                for line in full_response.lines() {
-                    if !line.starts_with("data: ") {
-                        continue;
-                    }
-                    let json_str = line.trim_start_matches("data: ").trim();
-                    if json_str == "[DONE]" {
-                        continue;
-                    }
+                    for line in full_response.lines() {
+                        if !line.starts_with("data: ") {
+                            continue;
+                        }
+                        let json_str = line.trim_start_matches("data: ").trim();
+                        if json_str == "[DONE]" {
+                            continue;
+                        }
 
-                    if let Ok(json) = serde_json::from_str::<Value>(json_str) {
-                        // OpenAI format: choices[0].delta.content / reasoning_content / tool_calls
-                        if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
-                            for choice in choices {
-                                if let Some(delta) = choice.get("delta") {
-                                    // Thinking/reasoning content
-                                    if let Some(thinking) =
-                                        delta.get("reasoning_content").and_then(|v| v.as_str())
-                                    {
-                                        thinking_content.push_str(thinking);
-                                    }
-                                    // Thinking signature in OpenAI delta
-                                    if let Some(sig) = delta
-                                        .get("signature")
-                                        .or_else(|| delta.get("thought_signature"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        thinking_signature = sig.to_string();
-                                    }
-                                    // Main response content
-                                    if let Some(content) =
-                                        delta.get("content").and_then(|v| v.as_str())
-                                    {
-                                        response_content.push_str(content);
-                                    }
-                                    // Tool calls
-                                    if let Some(delta_tool_calls) =
-                                        delta.get("tool_calls").and_then(|t| t.as_array())
-                                    {
-                                        for tc in delta_tool_calls {
-                                            if let Some(index) =
-                                                tc.get("index").and_then(|i| i.as_u64())
-                                            {
-                                                let idx = index as usize;
-                                                while tool_calls.len() <= idx {
-                                                    tool_calls.push(serde_json::json!({
+                        if let Ok(json) = serde_json::from_str::<Value>(json_str) {
+                            // OpenAI format: choices[0].delta.content / reasoning_content / tool_calls
+                            if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
+                                for choice in choices {
+                                    if let Some(delta) = choice.get("delta") {
+                                        // Thinking/reasoning content
+                                        if let Some(thinking) =
+                                            delta.get("reasoning_content").and_then(|v| v.as_str())
+                                        {
+                                            thinking_content.push_str(thinking);
+                                        }
+                                        // Thinking signature in OpenAI delta
+                                        if let Some(sig) = delta
+                                            .get("signature")
+                                            .or_else(|| delta.get("thought_signature"))
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            thinking_signature = sig.to_string();
+                                        }
+                                        // Main response content
+                                        if let Some(content) =
+                                            delta.get("content").and_then(|v| v.as_str())
+                                        {
+                                            response_content.push_str(content);
+                                        }
+                                        // Tool calls
+                                        if let Some(delta_tool_calls) =
+                                            delta.get("tool_calls").and_then(|t| t.as_array())
+                                        {
+                                            for tc in delta_tool_calls {
+                                                if let Some(index) =
+                                                    tc.get("index").and_then(|i| i.as_u64())
+                                                {
+                                                    let idx = index as usize;
+                                                    while tool_calls.len() <= idx {
+                                                        tool_calls.push(serde_json::json!({
                                                         "id": "",
                                                         "type": "function",
                                                         "function": { "name": "", "arguments": "" }
                                                     }));
-                                                }
-                                                let current_tc = &mut tool_calls[idx];
-                                                if let Some(id) =
-                                                    tc.get("id").and_then(|v| v.as_str())
-                                                {
-                                                    current_tc["id"] =
-                                                        Value::String(id.to_string());
-                                                }
-                                                if let Some(func) = tc.get("function") {
-                                                    if let Some(name) =
-                                                        func.get("name").and_then(|v| v.as_str())
-                                                    {
-                                                        current_tc["function"]["name"] =
-                                                            Value::String(name.to_string());
                                                     }
-                                                    if let Some(args) = func
-                                                        .get("arguments")
-                                                        .and_then(|v| v.as_str())
+                                                    let current_tc = &mut tool_calls[idx];
+                                                    if let Some(id) =
+                                                        tc.get("id").and_then(|v| v.as_str())
                                                     {
-                                                        append_json_string(
-                                                            &mut current_tc["function"]["arguments"],
-                                                            args,
-                                                        );
+                                                        current_tc["id"] =
+                                                            Value::String(id.to_string());
+                                                    }
+                                                    if let Some(func) = tc.get("function") {
+                                                        if let Some(name) = func
+                                                            .get("name")
+                                                            .and_then(|v| v.as_str())
+                                                        {
+                                                            current_tc["function"]["name"] =
+                                                                Value::String(name.to_string());
+                                                        }
+                                                        if let Some(args) = func
+                                                            .get("arguments")
+                                                            .and_then(|v| v.as_str())
+                                                        {
+                                                            append_json_string(
+                                                                &mut current_tc["function"]
+                                                                    ["arguments"],
+                                                                args,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1744,157 +1747,258 @@ pub async fn monitor_middleware(
                                     }
                                 }
                             }
-                        }
 
-                        // Gemini format: candidates[0].content.parts
-                        if let Some(candidates) = json.get("candidates").and_then(|c| c.as_array())
-                        {
-                            for cand in candidates {
-                                if let Some(content) = cand.get("content") {
-                                    if let Some(parts) =
-                                        content.get("parts").and_then(|p| p.as_array())
-                                    {
-                                        for part in parts {
-                                            if let Some(text) =
-                                                part.get("text").and_then(|t| t.as_str())
-                                            {
-                                                if part
-                                                    .get("thought")
-                                                    .and_then(|t| t.as_bool())
-                                                    .unwrap_or(false)
+                            // Gemini format: candidates[0].content.parts
+                            if let Some(candidates) =
+                                json.get("candidates").and_then(|c| c.as_array())
+                            {
+                                for cand in candidates {
+                                    if let Some(content) = cand.get("content") {
+                                        if let Some(parts) =
+                                            content.get("parts").and_then(|p| p.as_array())
+                                        {
+                                            for part in parts {
+                                                if let Some(text) =
+                                                    part.get("text").and_then(|t| t.as_str())
                                                 {
-                                                    thinking_content.push_str(text);
-                                                } else {
-                                                    response_content.push_str(text);
-                                                }
-                                            }
-                                            let sig = part
-                                                .get("thoughtSignature")
-                                                .or_else(|| part.get("thought_signature"))
-                                                .or_else(|| part.get("signature"))
-                                                .or_else(|| {
-                                                    part.get("functionCall")
-                                                        .and_then(|fc| fc.get("thoughtSignature"))
-                                                })
-                                                .or_else(|| {
-                                                    part.get("functionCall")
-                                                        .and_then(|fc| fc.get("thought_signature"))
-                                                })
-                                                .and_then(|s| s.as_str());
-                                            if let Some(s) = sig {
-                                                thinking_signature = s.to_string();
-                                            }
-                                            if let Some(fc) = part.get("functionCall") {
-                                                if let Some(name) =
-                                                    fc.get("name").and_then(|n| n.as_str())
-                                                {
-                                                    let call_id = if let Some(id_str) = fc
-                                                        .get("id")
-                                                        .and_then(|i| i.as_str())
-                                                        .filter(|s| !s.is_empty())
+                                                    if part
+                                                        .get("thought")
+                                                        .and_then(|t| t.as_bool())
+                                                        .unwrap_or(false)
                                                     {
-                                                        id_str.to_string()
+                                                        thinking_content.push_str(text);
                                                     } else {
-                                                        crate::proxy::thinking_store::synthesize_tool_id(
+                                                        response_content.push_str(text);
+                                                    }
+                                                }
+                                                let sig = part
+                                                    .get("thoughtSignature")
+                                                    .or_else(|| part.get("thought_signature"))
+                                                    .or_else(|| part.get("signature"))
+                                                    .or_else(|| {
+                                                        part.get("functionCall").and_then(|fc| {
+                                                            fc.get("thoughtSignature")
+                                                        })
+                                                    })
+                                                    .or_else(|| {
+                                                        part.get("functionCall").and_then(|fc| {
+                                                            fc.get("thought_signature")
+                                                        })
+                                                    })
+                                                    .and_then(|s| s.as_str());
+                                                if let Some(s) = sig {
+                                                    thinking_signature = s.to_string();
+                                                }
+                                                if let Some(fc) = part.get("functionCall") {
+                                                    if let Some(name) =
+                                                        fc.get("name").and_then(|n| n.as_str())
+                                                    {
+                                                        let call_id = if let Some(id_str) = fc
+                                                            .get("id")
+                                                            .and_then(|i| i.as_str())
+                                                            .filter(|s| !s.is_empty())
+                                                        {
+                                                            id_str.to_string()
+                                                        } else {
+                                                            crate::proxy::thinking_store::synthesize_tool_id(
                                                             name,
                                                             fc.get("args"),
                                                             "root",
                                                             tool_calls.len(),
                                                         )
-                                                    };
-                                                    let args = fc
-                                                        .get("args")
-                                                        .map(|a| a.to_string())
-                                                        .unwrap_or_else(|| "{}".to_string());
-                                                    tool_calls.push(serde_json::json!({
+                                                        };
+                                                        let args = fc
+                                                            .get("args")
+                                                            .map(|a| a.to_string())
+                                                            .unwrap_or_else(|| "{}".to_string());
+                                                        tool_calls.push(serde_json::json!({
                                                         "id": call_id,
                                                         "type": "function",
                                                         "function": { "name": name, "arguments": args }
                                                     }));
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Claude/Anthropic format: content_block_start, content_block_delta, etc.
-                        let msg_type = json.get("type").and_then(|t| t.as_str());
-                        match msg_type {
-                            Some("content_block_start") => {
-                                if let (Some(index), Some(block)) = (
-                                    json.get("index").and_then(|i| i.as_u64()),
-                                    json.get("content_block"),
-                                ) {
-                                    let idx = index as usize;
-                                    if block.get("type").and_then(|t| t.as_str())
-                                        == Some("tool_use")
-                                    {
-                                        let id =
-                                            block.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                        let name = block
-                                            .get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        while tool_calls.len() <= idx {
-                                            tool_calls.push(Value::Null);
+                            // Claude/Anthropic format: content_block_start, content_block_delta, etc.
+                            let msg_type = json.get("type").and_then(|t| t.as_str());
+                            match msg_type {
+                                Some("content_block_start") => {
+                                    if let (Some(index), Some(block)) = (
+                                        json.get("index").and_then(|i| i.as_u64()),
+                                        json.get("content_block"),
+                                    ) {
+                                        let idx = index as usize;
+                                        if block.get("type").and_then(|t| t.as_str())
+                                            == Some("tool_use")
+                                        {
+                                            let id = block
+                                                .get("id")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let name = block
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            while tool_calls.len() <= idx {
+                                                tool_calls.push(Value::Null);
+                                            }
+                                            tool_calls[idx] = serde_json::json!({
+                                                "id": id,
+                                                "type": "function",
+                                                "function": { "name": name, "arguments": "" }
+                                            });
                                         }
-                                        tool_calls[idx] = serde_json::json!({
-                                            "id": id,
-                                            "type": "function",
-                                            "function": { "name": name, "arguments": "" }
-                                        });
-                                    }
-                                    if let Some(thinking) =
-                                        block.get("thinking").and_then(|v| v.as_str())
-                                    {
-                                        thinking_content.push_str(thinking);
-                                    }
-                                    if let Some(sig) = block
-                                        .get("signature")
-                                        .or_else(|| block.get("thought_signature"))
-                                        .or_else(|| block.get("thoughtSignature"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        thinking_signature = sig.to_string();
+                                        if let Some(thinking) =
+                                            block.get("thinking").and_then(|v| v.as_str())
+                                        {
+                                            thinking_content.push_str(thinking);
+                                        }
+                                        if let Some(sig) = block
+                                            .get("signature")
+                                            .or_else(|| block.get("thought_signature"))
+                                            .or_else(|| block.get("thoughtSignature"))
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            thinking_signature = sig.to_string();
+                                        }
                                     }
                                 }
-                            }
-                            Some("content_block_delta") => {
-                                if let (Some(index), Some(delta)) = (
-                                    json.get("index").and_then(|i| i.as_u64()),
-                                    json.get("delta"),
-                                ) {
-                                    let idx = index as usize;
+                                Some("content_block_delta") => {
+                                    if let (Some(index), Some(delta)) = (
+                                        json.get("index").and_then(|i| i.as_u64()),
+                                        json.get("delta"),
+                                    ) {
+                                        let idx = index as usize;
 
-                                    // Tool use input delta (Anthropic 官方协议为 partial_json 增量)
-                                    let delta_json = delta
-                                        .get("partial_json")
-                                        .or_else(|| delta.get("input_json_delta"))
-                                        .or_else(|| delta.get("text"))
-                                        .and_then(|v| v.as_str());
+                                        // Tool use input delta (Anthropic 官方协议为 partial_json 增量)
+                                        let delta_json = delta
+                                            .get("partial_json")
+                                            .or_else(|| delta.get("input_json_delta"))
+                                            .or_else(|| delta.get("text"))
+                                            .and_then(|v| v.as_str());
 
-                                    if let Some(delta_str) = delta_json {
-                                        if idx < tool_calls.len() && !tool_calls[idx].is_null() {
+                                        if let Some(delta_str) = delta_json {
+                                            if idx < tool_calls.len() && !tool_calls[idx].is_null()
+                                            {
+                                                append_json_string(
+                                                    &mut tool_calls[idx]["function"]["arguments"],
+                                                    delta_str,
+                                                );
+                                            }
+                                        }
+                                        // Legacy/Native thinking block
+                                        if let Some(thinking) =
+                                            delta.get("thinking").and_then(|v| v.as_str())
+                                        {
+                                            thinking_content.push_str(thinking);
+                                        }
+                                        // Thinking signature in delta (Claude signature_delta or direct signature)
+                                        if let Some(sig) = delta
+                                            .get("signature")
+                                            .or_else(|| delta.get("thought_signature"))
+                                            .or_else(|| delta.get("thoughtSignature"))
+                                            .and_then(|v| v.as_str())
+                                        {
+                                            thinking_signature = sig.to_string();
+                                        }
+                                        // Text content
+                                        if let Some(text) =
+                                            delta.get("text").and_then(|v| v.as_str())
+                                        {
+                                            response_content.push_str(text);
+                                        }
+                                    }
+                                }
+                                Some("message_delta") => {
+                                    if let Some(delta) = json.get("delta") {
+                                        if let Some(usage) = delta.get("usage") {
+                                            if let Some(output_tokens) =
+                                                usage.get("output_tokens").and_then(|v| v.as_u64())
+                                            {
+                                                log.output_tokens = Some(output_tokens as u32);
+                                            }
+                                        }
+                                    }
+                                }
+                                Some("response.output_text.delta") => {
+                                    if let Some(text) = json.get("delta").and_then(|v| v.as_str()) {
+                                        response_content.push_str(text);
+                                    }
+                                }
+                                Some("response.reasoning_summary_text.delta") => {
+                                    if let Some(text) = json.get("delta").and_then(|v| v.as_str()) {
+                                        thinking_content.push_str(text);
+                                    }
+                                }
+                                Some("response.output_item.added") => {
+                                    if let Some(item) = json.get("item") {
+                                        if matches!(
+                                            item.get("type").and_then(Value::as_str),
+                                            Some("function_call" | "custom_tool_call")
+                                        ) {
+                                            let name = item
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let id = item
+                                                .get("call_id")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            tool_calls.push(serde_json::json!({
+                                                "id": id,
+                                                "type": "function",
+                                                "function": { "name": name, "arguments": "" }
+                                            }));
+                                        }
+                                    }
+                                }
+                                Some("response.custom_tool_call_input.delta") => {
+                                    if let (Some(call_id), Some(delta)) = (
+                                        json.get("call_id").and_then(Value::as_str),
+                                        json.get("delta").and_then(Value::as_str),
+                                    ) {
+                                        if let Some(call) = tool_calls.iter_mut().find(|call| {
+                                            call.get("id").and_then(Value::as_str) == Some(call_id)
+                                        }) {
+                                            let old_args = call["function"]["arguments"]
+                                                .as_str()
+                                                .unwrap_or("");
+                                            call["function"]["arguments"] =
+                                                Value::String(format!("{}{}", old_args, delta));
+                                        }
+                                    }
+                                }
+                                Some("response.function_call_arguments.delta") => {
+                                    if let Some(delta) = json.get("delta").and_then(|v| v.as_str())
+                                    {
+                                        if let Some(last_tc) = tool_calls.last_mut() {
                                             append_json_string(
-                                                &mut tool_calls[idx]["function"]["arguments"],
-                                                delta_str,
+                                                &mut last_tc["function"]["arguments"],
+                                                delta,
                                             );
                                         }
                                     }
-                                    // Legacy/Native thinking block
+                                }
+                                _ => {}
+                            }
+
+                            // Legacy Claude delta (for older implementations or simplified streams)
+                            if msg_type.is_none() {
+                                if let Some(delta) = json.get("delta") {
+                                    // Thinking block
                                     if let Some(thinking) =
                                         delta.get("thinking").and_then(|v| v.as_str())
                                     {
                                         thinking_content.push_str(thinking);
                                     }
-                                    // Thinking signature in delta (Claude signature_delta or direct signature)
-                                    if let Some(sig) = delta
-                                        .get("signature")
-                                        .or_else(|| delta.get("thought_signature"))
-                                        .or_else(|| delta.get("thoughtSignature"))
-                                        .and_then(|v| v.as_str())
+                                    // Thinking signature
+                                    if let Some(sig) =
+                                        delta.get("signature").and_then(|v| v.as_str())
                                     {
                                         thinking_signature = sig.to_string();
                                     }
@@ -1904,287 +2008,225 @@ pub async fn monitor_middleware(
                                     }
                                 }
                             }
-                            Some("message_delta") => {
-                                if let Some(delta) = json.get("delta") {
-                                    if let Some(usage) = delta.get("usage") {
-                                        if let Some(output_tokens) =
-                                            usage.get("output_tokens").and_then(|v| v.as_u64())
+
+                            // Token usage extraction
+                            if let Some(usage) = json
+                                .get("usage")
+                                .or(json.get("usageMetadata"))
+                                .or(json.get("response").and_then(|r| r.get("usage")))
+                                .or(json.get("response").and_then(|r| r.get("usageMetadata")))
+                            {
+                                log.input_tokens = extract_input_tokens(usage);
+                                log.output_tokens = extract_output_tokens(usage);
+                                cached_tokens =
+                                    cached_tokens.or_else(|| extract_cached_tokens(usage));
+                                log.cached_tokens = log.cached_tokens.or(cached_tokens);
+                                reasoning_tokens =
+                                    reasoning_tokens.or_else(|| extract_reasoning_tokens(usage));
+                                log.reasoning_tokens = log.reasoning_tokens.or(reasoning_tokens);
+
+                                if log.input_tokens.is_none() && log.output_tokens.is_none() {
+                                    log.output_tokens = usage
+                                        .get("total_tokens")
+                                        .or(usage.get("totalTokenCount"))
+                                        .and_then(|v| v.as_u64())
+                                        .map(|v| v as u32);
+                                }
+                            }
+                        }
+                    }
+
+                    // [Timing Diagnostics] 注入耗时诊断元数据 (秒)
+                    let mut timing_obj = serde_json::Map::new();
+                    if let Some(clean) = headers_map
+                        .get("x-timing-clean-ms")
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(n) = clean.parse::<f64>() {
+                            timing_obj.insert("clean_s".to_string(), serde_json::json!(n / 1000.0));
+                        }
+                    }
+                    if let Some(norm) = headers_map.get("x-timing-norm-ms").and_then(|v| v.as_str())
+                    {
+                        if let Ok(n) = norm.parse::<f64>() {
+                            timing_obj.insert("norm_s".to_string(), serde_json::json!(n / 1000.0));
+                        }
+                    }
+                    if let Some(th) = headers_map
+                        .get("x-timing-thinking-ms")
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(n) = th.parse::<f64>() {
+                            timing_obj
+                                .insert("thinking_s".to_string(), serde_json::json!(n / 1000.0));
+                        }
+                    }
+                    let mut ttft_val = 0.0;
+                    if let Some(ttft_ms) = final_ttft_ms {
+                        ttft_val = ttft_ms / 1000.0;
+                        timing_obj.insert("ttft_s".to_string(), serde_json::json!(ttft_val));
+                    } else if let Some(ttft) =
+                        headers_map.get("x-timing-ttft-ms").and_then(|v| v.as_str())
+                    {
+                        if let Ok(n) = ttft.parse::<f64>() {
+                            if n > 0.0 {
+                                ttft_val = n / 1000.0;
+                                timing_obj
+                                    .insert("ttft_s".to_string(), serde_json::json!(ttft_val));
+                            }
+                        }
+                    }
+                    if let Some(oh) = headers_map
+                        .get("x-timing-ttft-overhead-ms")
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(n) = oh.parse::<f64>() {
+                            let overhead_s = n / 1000.0;
+                            if overhead_s > 0.0 {
+                                timing_obj.insert(
+                                    "ttft_overhead_s".to_string(),
+                                    serde_json::json!(overhead_s),
+                                );
+                                if ttft_val > 0.0 {
+                                    timing_obj.insert(
+                                        "ttft_total_wait_s".to_string(),
+                                        serde_json::json!(ttft_val + overhead_s),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(attempts) = attempts_for_stream {
+                        if !attempts.is_empty() {
+                            timing_obj.insert(
+                                "ttft_attempts".to_string(),
+                                serde_json::to_value(&attempts).unwrap_or(serde_json::Value::Null),
+                            );
+                        }
+                    }
+                    timing_obj.insert(
+                        "stream_s".to_string(),
+                        serde_json::json!(stream_ms / 1000.0),
+                    );
+                    timing_obj.insert("total_s".to_string(), serde_json::json!(total_ms / 1000.0));
+
+                    // 优先从 tail 兜底提取 token（若当前尚无 token 数据）
+                    if log.input_tokens.is_none() && log.output_tokens.is_none() {
+                        if let Ok(full_tail) = std::str::from_utf8(&last_few_bytes) {
+                            for line in full_tail.lines().rev() {
+                                if line.starts_with("data: ")
+                                    && (line.contains("\"usage\"")
+                                        || line.contains("\"usageMetadata\""))
+                                {
+                                    let json_str = line.trim_start_matches("data: ").trim();
+                                    if let Ok(json) = serde_json::from_str::<Value>(json_str) {
+                                        if let Some(usage) = json
+                                            .get("usage")
+                                            .or(json.get("usageMetadata"))
+                                            .or(json.get("response").and_then(|r| r.get("usage")))
+                                            .or(json
+                                                .get("response")
+                                                .and_then(|r| r.get("usageMetadata")))
                                         {
-                                            log.output_tokens = Some(output_tokens as u32);
+                                            log.input_tokens = extract_input_tokens(usage);
+                                            log.output_tokens = extract_output_tokens(usage);
+                                            cached_tokens = cached_tokens
+                                                .or_else(|| extract_cached_tokens(usage));
+                                            log.cached_tokens = log.cached_tokens.or(cached_tokens);
+                                            reasoning_tokens = reasoning_tokens
+                                                .or_else(|| extract_reasoning_tokens(usage));
+                                            break;
                                         }
                                     }
                                 }
                             }
-                            Some("response.output_text.delta") => {
-                                if let Some(text) = json.get("delta").and_then(|v| v.as_str()) {
-                                    response_content.push_str(text);
-                                }
-                            }
-                            Some("response.reasoning_summary_text.delta") => {
-                                if let Some(text) = json.get("delta").and_then(|v| v.as_str()) {
-                                    thinking_content.push_str(text);
-                                }
-                            }
-                            Some("response.output_item.added") => {
-                                if let Some(item) = json.get("item") {
-                                    if item.get("type").and_then(|t| t.as_str())
-                                        == Some("function_call")
-                                    {
-                                        let name =
-                                            item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                        let id = item
-                                            .get("call_id")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        tool_calls.push(serde_json::json!({
-                                            "id": id,
-                                            "type": "function",
-                                            "function": { "name": name, "arguments": "" }
-                                        }));
-                                    }
-                                }
-                            }
-                            Some("response.function_call_arguments.delta") => {
-                                if let Some(delta) = json.get("delta").and_then(|v| v.as_str()) {
-                                    if let Some(last_tc) = tool_calls.last_mut() {
-                                        append_json_string(
-                                            &mut last_tc["function"]["arguments"],
-                                            delta,
-                                        );
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-
-                        // Legacy Claude delta (for older implementations or simplified streams)
-                        if msg_type.is_none() {
-                            if let Some(delta) = json.get("delta") {
-                                // Thinking block
-                                if let Some(thinking) =
-                                    delta.get("thinking").and_then(|v| v.as_str())
-                                {
-                                    thinking_content.push_str(thinking);
-                                }
-                                // Thinking signature
-                                if let Some(sig) = delta.get("signature").and_then(|v| v.as_str()) {
-                                    thinking_signature = sig.to_string();
-                                }
-                                // Text content
-                                if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                                    response_content.push_str(text);
-                                }
-                            }
-                        }
-
-                        // Token usage extraction
-                        if let Some(usage) = json
-                            .get("usage")
-                            .or(json.get("usageMetadata"))
-                            .or(json.get("response").and_then(|r| r.get("usage")))
-                            .or(json.get("response").and_then(|r| r.get("usageMetadata")))
-                        {
-                            log.input_tokens = extract_input_tokens(usage);
-                            log.output_tokens = extract_output_tokens(usage);
-                            cached_tokens = cached_tokens.or_else(|| extract_cached_tokens(usage));
-                            log.cached_tokens = log.cached_tokens.or(cached_tokens);
-                            reasoning_tokens =
-                                reasoning_tokens.or_else(|| extract_reasoning_tokens(usage));
-                            log.reasoning_tokens = log.reasoning_tokens.or(reasoning_tokens);
-
-                            if log.input_tokens.is_none() && log.output_tokens.is_none() {
-                                log.output_tokens = usage
-                                    .get("total_tokens")
-                                    .or(usage.get("totalTokenCount"))
-                                    .and_then(|v| v.as_u64())
-                                    .map(|v| v as u32);
-                            }
                         }
                     }
-                }
 
-                // [Timing Diagnostics] 注入耗时诊断元数据 (秒)
-                let mut timing_obj = serde_json::Map::new();
-                if let Some(clean) = headers_map
-                    .get("x-timing-clean-ms")
-                    .and_then(|v| v.as_str())
-                {
-                    if let Ok(n) = clean.parse::<f64>() {
-                        timing_obj.insert("clean_s".to_string(), serde_json::json!(n / 1000.0));
-                    }
-                }
-                if let Some(norm) = headers_map.get("x-timing-norm-ms").and_then(|v| v.as_str()) {
-                    if let Ok(n) = norm.parse::<f64>() {
-                        timing_obj.insert("norm_s".to_string(), serde_json::json!(n / 1000.0));
-                    }
-                }
-                if let Some(th) = headers_map
-                    .get("x-timing-thinking-ms")
-                    .and_then(|v| v.as_str())
-                {
-                    if let Ok(n) = th.parse::<f64>() {
-                        timing_obj.insert("thinking_s".to_string(), serde_json::json!(n / 1000.0));
-                    }
-                }
-                let mut ttft_val = 0.0;
-                if let Some(ttft_ms) = final_ttft_ms {
-                    ttft_val = ttft_ms / 1000.0;
-                    timing_obj.insert("ttft_s".to_string(), serde_json::json!(ttft_val));
-                } else if let Some(ttft) =
-                    headers_map.get("x-timing-ttft-ms").and_then(|v| v.as_str())
-                {
-                    if let Ok(n) = ttft.parse::<f64>() {
-                        if n > 0.0 {
-                            ttft_val = n / 1000.0;
-                            timing_obj.insert("ttft_s".to_string(), serde_json::json!(ttft_val));
-                        }
-                    }
-                }
-                if let Some(oh) = headers_map
-                    .get("x-timing-ttft-overhead-ms")
-                    .and_then(|v| v.as_str())
-                {
-                    if let Ok(n) = oh.parse::<f64>() {
-                        let overhead_s = n / 1000.0;
-                        if overhead_s > 0.0 {
-                            timing_obj.insert(
-                                "ttft_overhead_s".to_string(),
-                                serde_json::json!(overhead_s),
+                    let has_actual_content = !response_content.is_empty()
+                        || !tool_calls.is_empty()
+                        || !thinking_content.is_empty();
+
+                    let mut usage_obj = serde_json::Map::new();
+                    if has_actual_content
+                        || log.input_tokens.is_some()
+                        || log.output_tokens.is_some()
+                    {
+                        let input_toks = log.input_tokens.unwrap_or(0);
+                        let output_toks = log.output_tokens.unwrap_or(0);
+                        let cached_toks = cached_tokens.or(log.cached_tokens).unwrap_or(0);
+                        let reasoning_toks = reasoning_tokens.unwrap_or(0);
+
+                        let total_in = if cached_toks > input_toks {
+                            input_toks + cached_toks
+                        } else {
+                            input_toks
+                        };
+                        let total_toks = total_in + output_toks;
+
+                        usage_obj.insert("input_tokens".to_string(), serde_json::json!(total_in));
+                        usage_obj
+                            .insert("output_tokens".to_string(), serde_json::json!(output_toks));
+                        usage_obj.insert("total_tokens".to_string(), serde_json::json!(total_toks));
+                        if cached_toks > 0 {
+                            usage_obj.insert(
+                                "cached_tokens".to_string(),
+                                serde_json::json!(cached_toks),
                             );
-                            if ttft_val > 0.0 {
-                                timing_obj.insert(
-                                    "ttft_total_wait_s".to_string(),
-                                    serde_json::json!(ttft_val + overhead_s),
+                            if total_in > 0 {
+                                let hit_rate = (cached_toks as f64 / total_in as f64 * 100.0)
+                                    .min(100.0)
+                                    .max(0.0);
+                                usage_obj.insert(
+                                    "cache_hit_rate".to_string(),
+                                    serde_json::json!(format!("{:.1}%", hit_rate)),
                                 );
                             }
                         }
-                    }
-                }
-
-                if let Some(attempts) = attempts_for_stream {
-                    if !attempts.is_empty() {
-                        timing_obj.insert(
-                            "ttft_attempts".to_string(),
-                            serde_json::to_value(&attempts).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                }
-                timing_obj.insert(
-                    "stream_s".to_string(),
-                    serde_json::json!(stream_ms / 1000.0),
-                );
-                timing_obj.insert("total_s".to_string(), serde_json::json!(total_ms / 1000.0));
-
-                // 优先从 tail 兜底提取 token（若当前尚无 token 数据）
-                if log.input_tokens.is_none() && log.output_tokens.is_none() {
-                    if let Ok(full_tail) = std::str::from_utf8(&last_few_bytes) {
-                        for line in full_tail.lines().rev() {
-                            if line.starts_with("data: ")
-                                && (line.contains("\"usage\"")
-                                    || line.contains("\"usageMetadata\""))
-                            {
-                                let json_str = line.trim_start_matches("data: ").trim();
-                                if let Ok(json) = serde_json::from_str::<Value>(json_str) {
-                                    if let Some(usage) = json
-                                        .get("usage")
-                                        .or(json.get("usageMetadata"))
-                                        .or(json.get("response").and_then(|r| r.get("usage")))
-                                        .or(json
-                                            .get("response")
-                                            .and_then(|r| r.get("usageMetadata")))
-                                    {
-                                        log.input_tokens = extract_input_tokens(usage);
-                                        log.output_tokens = extract_output_tokens(usage);
-                                        cached_tokens =
-                                            cached_tokens.or_else(|| extract_cached_tokens(usage));
-                                        log.cached_tokens = log.cached_tokens.or(cached_tokens);
-                                        reasoning_tokens = reasoning_tokens
-                                            .or_else(|| extract_reasoning_tokens(usage));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let has_actual_content = !response_content.is_empty()
-                    || !tool_calls.is_empty()
-                    || !thinking_content.is_empty();
-
-                let mut usage_obj = serde_json::Map::new();
-                if has_actual_content || log.input_tokens.is_some() || log.output_tokens.is_some() {
-                    let input_toks = log.input_tokens.unwrap_or(0);
-                    let output_toks = log.output_tokens.unwrap_or(0);
-                    let cached_toks = cached_tokens.or(log.cached_tokens).unwrap_or(0);
-                    let reasoning_toks = reasoning_tokens.unwrap_or(0);
-
-                    let total_in = if cached_toks > input_toks {
-                        input_toks + cached_toks
-                    } else {
-                        input_toks
-                    };
-                    let total_toks = total_in + output_toks;
-
-                    usage_obj.insert("input_tokens".to_string(), serde_json::json!(total_in));
-                    usage_obj.insert("output_tokens".to_string(), serde_json::json!(output_toks));
-                    usage_obj.insert("total_tokens".to_string(), serde_json::json!(total_toks));
-                    if cached_toks > 0 {
-                        usage_obj
-                            .insert("cached_tokens".to_string(), serde_json::json!(cached_toks));
-                        if total_in > 0 {
-                            let hit_rate = (cached_toks as f64 / total_in as f64 * 100.0)
-                                .min(100.0)
-                                .max(0.0);
+                        if reasoning_toks > 0 {
                             usage_obj.insert(
-                                "cache_hit_rate".to_string(),
-                                serde_json::json!(format!("{:.1}%", hit_rate)),
+                                "reasoning_tokens".to_string(),
+                                serde_json::json!(reasoning_toks),
                             );
                         }
                     }
-                    if reasoning_toks > 0 {
-                        usage_obj.insert(
-                            "reasoning_tokens".to_string(),
-                            serde_json::json!(reasoning_toks),
+
+                    // 🌟 构建统一的满血简要版响应报文 (包含网关权威签名回填与确定性 Tool ID)
+                    let consolidated = build_canonical_consolidated_response(
+                        thinking_content,
+                        thinking_signature,
+                        response_content,
+                        tool_calls,
+                        log.session_id.as_deref(),
+                        &log.id,
+                        timing_obj,
+                        if usage_obj.is_empty() {
+                            None
+                        } else {
+                            Some(usage_obj)
+                        },
+                    );
+
+                    if consolidated
+                        .as_object()
+                        .map(|m| m.is_empty())
+                        .unwrap_or(true)
+                    {
+                        // Fallback: store raw SSE data if parsing failed
+                        log.response_body = Some(full_response.to_string());
+                    } else {
+                        log.response_body = Some(
+                            serde_json::to_string_pretty(&consolidated)
+                                .unwrap_or_else(|_| full_response.to_string()),
                         );
                     }
-                }
-
-                // 🌟 构建统一的满血简要版响应报文 (包含网关权威签名回填与确定性 Tool ID)
-                let consolidated = build_canonical_consolidated_response(
-                    thinking_content,
-                    thinking_signature,
-                    response_content,
-                    tool_calls,
-                    log.session_id.as_deref(),
-                    &log.id,
-                    timing_obj,
-                    if usage_obj.is_empty() {
-                        None
-                    } else {
-                        Some(usage_obj)
-                    },
-                );
-
-                if consolidated
-                    .as_object()
-                    .map(|m| m.is_empty())
-                    .unwrap_or(true)
-                {
-                    // Fallback: store raw SSE data if parsing failed
-                    log.response_body = Some(full_response.to_string());
                 } else {
-                    log.response_body = Some(
-                        serde_json::to_string_pretty(&consolidated)
-                            .unwrap_or_else(|_| full_response.to_string()),
-                    );
+                    log.response_body = Some(format!(
+                        "[Binary Stream Data: {} bytes]",
+                        total_stream_bytes
+                    ));
                 }
-            } else {
-                log.response_body = Some(format!(
-                    "[Binary Stream Data: {} bytes]",
-                    total_stream_bytes
-                ));
-            }
             }
             // Release captured SSE buffer immediately before downstream async logging (Issue #4054)
             drop(all_stream_data);
@@ -2283,7 +2325,8 @@ pub async fn monitor_middleware(
         let (parts, body) = response.into_parts();
         match axum::body::to_bytes(body, MAX_RESPONSE_LOG_SIZE).await {
             Ok(bytes) => {
-                let need_response_body = logging_enabled || monitor.is_enabled() || log.status >= 400;
+                let need_response_body =
+                    logging_enabled || monitor.is_enabled() || log.status >= 400;
                 if let Ok(s) = std::str::from_utf8(&bytes) {
                     let parsed_json = serde_json::from_str::<Value>(s).ok();
                     if let Some(json) = parsed_json.as_ref() {

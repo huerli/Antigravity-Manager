@@ -1360,8 +1360,8 @@ pub fn transform_openai_request_with_session(
 
     if config.request_type == "image_gen" {
         final_body["requestType"] = json!("image_gen");
-    } else if is_agent_request {
-        final_body["requestType"] = json!("agent");
+    } else if is_agent_request && config.request_type != "none" {
+        final_body["requestType"] = json!(&config.request_type);
     }
 
     if let Some(tok) = token {

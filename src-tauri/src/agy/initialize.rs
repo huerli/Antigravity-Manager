@@ -117,6 +117,13 @@ pub(super) mod grant {
             self.0.token.access_token.zeroize();
             self.0.token.refresh_token.zeroize();
             self.0.token.id_token.zeroize();
+            if let Some(channels) = &mut self.0.token.channel_tokens {
+                for grant in channels.values_mut() {
+                    grant.access_token.zeroize();
+                    grant.refresh_token.zeroize();
+                    grant.id_token.zeroize();
+                }
+            }
         }
     }
 
@@ -143,6 +150,7 @@ pub(super) mod grant {
 
     pub(in crate::agy) struct Verified {
         pub(in crate::agy) payload: Zeroizing<String>,
+        pub(in crate::agy) unified: bool,
         // Memory-only guard against replacing or withdrawing the authorization
         // between network verification and the atomic keyring commit.
         revision: [u8; 32],
@@ -209,6 +217,7 @@ pub(super) mod grant {
         let payload = Zeroizing::new(integration::keyring_payload(row).map_err(|_| State::Error)?);
         Ok(Verified {
             payload,
+            unified: integration::is_unified_grant(&row.token),
             revision: revision(row),
         })
     }

@@ -442,7 +442,9 @@ impl Session {
                 "--collection=/org/freedesktop/secrets/collection/login",
                 "--label=Antigravity CLI",
             ])
-            .args(crate::modules::integration::AGY_KEYRING_ATTRIBUTES)
+            .args(crate::modules::integration::agy_keyring_attributes(
+                grant.unified,
+            ))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -527,6 +529,13 @@ pub(super) async fn initialize(item: &Account, exe: &Path) -> Result<Source, Sta
         }
         fs::copy(&destination, &staged).map_err(|_| State::Error)?;
     }
+    // The CLI resolves its keyring slot from the marker in its private HOME.
+    // Verify that exact pair in staging. Never modify the desktop marker.
+    let marker = |path: &Path| path.join(".gemini/antigravity-unified-session");
+    if grant.unified {
+        private_dir(&home.join(".gemini"))?;
+        fs::write(marker(&home), b"").map_err(|_| State::Error)?;
+    }
     let writer = Session::connect(&profile, &service, &home).await?;
     let write = timeout(STARTUP, writer.store_verified(&grant)).await;
     writer.close().await;
@@ -546,16 +555,38 @@ pub(super) async fn initialize(item: &Account, exe: &Path) -> Result<Source, Sta
         grant.recheck(item)?;
         profile.secret.persist(item).await?;
     }
-    grant
-        .recheck(item)?
-        .publish(&staged, &destination)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                State::Busy
-            } else {
-                State::Error
-            }
-        })?;
+    let live_marker = marker(&profile.home);
+    private_dir(&profile.home.join(".gemini"))?;
+    let previous = match fs::symlink_metadata(&live_marker) {
+        Ok(m) if m.is_file() => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        _ => return Err(State::Error),
+    };
+    let version = grant.recheck(item)?;
+    let set_marker = |active| {
+        if active {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&live_marker)
+                .map(|_| ())
+        } else {
+            fs::remove_file(&live_marker)
+        }
+    };
+    if previous != grant.unified {
+        set_marker(grant.unified).map_err(|_| State::Error)?;
+    }
+    version.publish(&staged, &destination).map_err(|error| {
+        if previous != grant.unified && set_marker(previous).is_err() {
+            return State::Error;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock {
+            State::Busy
+        } else {
+            State::Error
+        }
+    })?;
     Ok(Source::Manager)
 }
 

@@ -42,10 +42,32 @@ fn sanitize_cmd_value(value: &str) -> String {
     value.replace(['\0', '\r', '\n', '"', '%'], "")
 }
 
+// A desktop launch may inherit npm's prefix but not the terminal's PATH (#3159).
+fn npm_prefix() -> Option<PathBuf> {
+    ["npm_config_prefix", "NPM_CONFIG_PREFIX"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .find(|path| path.is_absolute())
+}
+
 /// Windows 常见 CLI 安装路径扫描
 #[cfg(target_os = "windows")]
 fn scan_windows_cli_paths(cmd: &str) -> Option<PathBuf> {
     let mut common_paths: Vec<PathBuf> = Vec::new();
+
+    for dir in [
+        npm_prefix(),
+        std::env::var_os("NVM_SYMLINK").map(PathBuf::from),
+        std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("nodejs")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|dir| dir.is_absolute())
+    {
+        common_paths.push(dir.join(format!("{cmd}.cmd")));
+        common_paths.push(dir.join(format!("{cmd}.exe")));
+    }
 
     // 常见 Windows 安装路径，按优先级排序（仅加入可推导出的绝对路径，避免空/相对路径误判）
     if let Some(app_data) = std::env::var_os("APPDATA") {
@@ -521,6 +543,21 @@ pub fn check_cli_installed(app: &CliApp) -> (bool, Option<String>) {
                 }
             }
 
+            if let Some(prefix) = npm_prefix() {
+                let candidate = prefix.join("bin").join(cmd);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if candidate
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                    {
+                        installed = true;
+                        executable_path = candidate;
+                        break;
+                    }
+                }
+            }
             let mut found_explicit = false;
             for path in common_paths {
                 let full_path = path.join(cmd);
@@ -1166,6 +1203,29 @@ pub fn sync_config(
     sync_config_unlocked(app, proxy_url, api_key, model)
 }
 
+fn is_apikey_fun_relay_url(proxy_url: &str) -> bool {
+    let normalized = proxy_url.trim().to_ascii_lowercase();
+    if normalized.contains("apikey.fun") || normalized.contains("apikey.fan") {
+        return true;
+    }
+
+    let without_scheme = normalized
+        .split_once("://")
+        .map_or(normalized.as_str(), |(_, rest)| rest);
+    let authority = without_scheme
+        .split(|c| matches!(c, '/' | '?' | '#'))
+        .next()
+        .unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or(host_port)
+        .trim_end_matches('.');
+
+    host == "api.tm" || host.ends_with(".api.tm")
+}
+
 fn sync_config_unlocked(
     app: &CliApp,
     proxy_url: &str,
@@ -1241,8 +1301,7 @@ fn sync_config_unlocked(
                             Value::String(proxy_url.to_string()),
                         );
                         if !api_key.is_empty() {
-                            if proxy_url.contains("apikey.fun") || proxy_url.contains("apikey.fan")
-                            {
+                            if is_apikey_fun_relay_url(proxy_url) {
                                 env_obj.insert(
                                     "ANTHROPIC_AUTH_TOKEN".to_string(),
                                     Value::String(api_key.to_string()),
@@ -1295,7 +1354,7 @@ fn sync_config_unlocked(
                             "OPENAI_API_KEY".to_string(),
                             Value::String(api_key.to_string()),
                         );
-                        if proxy_url.contains("apikey.fun") || proxy_url.contains("apikey.fan") {
+                        if is_apikey_fun_relay_url(proxy_url) {
                             obj.remove("OPENAI_BASE_URL");
                         } else {
                             // Codex 的 auth.json 似乎也支持 OPENAI_BASE_URL，但 ccs 没写，我们也同步写一下
@@ -1314,8 +1373,7 @@ fn sync_config_unlocked(
 
                     // 必须使用 custom 提供商，Codex 不支持原生的 codex provider
                     let provider_key = "custom";
-                    let is_apikey_fun =
-                        proxy_url.contains("apikey.fun") || proxy_url.contains("apikey.fan");
+                    let is_apikey_fun = is_apikey_fun_relay_url(proxy_url);
                     let display_name = if is_apikey_fun {
                         "APIKEY.FUN"
                     } else {

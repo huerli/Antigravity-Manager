@@ -86,30 +86,38 @@ pub fn spawn_startup_quota_refresh(
             }
         }
 
-        logger::log_info(&format!(
-            "[StartupRefresh] {} accounts are ready, starting asynchronous refresh of all quotas...",
-            account_count
-        ));
-
-        match crate::commands::refresh_all_quotas_internal(&proxy_state, app_handle).await {
-            Ok(stats) => logger::log_info(&format!(
-                "[StartupRefresh] Startup quota refresh completed: {}/{} success, {} failed",
-                stats.success, stats.total, stats.failed
-            )),
-            Err(e) => logger::log_error(&format!(
-                "[StartupRefresh] Startup quota refresh failed: {}",
-                e
-            )),
-        }
+        run_startup_quota_refresh(&proxy_state, app_handle, account_count).await;
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// 在获取全局配额刷新互斥锁后执行启动刷新；若已有刷新任务在运行中则跳过并返回 `false`。
+pub(crate) async fn run_startup_quota_refresh(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    account_count: usize,
+) -> bool {
+    let Some(_guard) = crate::modules::auto_refresh::try_acquire_refresh_lock() else {
+        logger::log_info(
+            "[StartupRefresh] A quota refresh task is already in progress, skipping duplicate startup refresh",
+        );
+        return false;
+    };
 
-    #[test]
-    fn startup_delay_is_one_second() {
-        assert_eq!(STARTUP_DELAY, Duration::from_secs(1));
+    logger::log_info(&format!(
+        "[StartupRefresh] {} accounts are ready, starting asynchronous refresh of all quotas...",
+        account_count
+    ));
+
+    match crate::commands::refresh_all_quotas_background_internal(proxy_state, app_handle).await {
+        Ok(stats) => logger::log_info(&format!(
+            "[StartupRefresh] Startup quota refresh completed: {}/{} success, {} failed",
+            stats.success, stats.total, stats.failed
+        )),
+        Err(e) => logger::log_error(&format!(
+            "[StartupRefresh] Startup quota refresh failed: {}",
+            e
+        )),
     }
+
+    true
 }

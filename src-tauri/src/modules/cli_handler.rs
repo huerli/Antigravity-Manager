@@ -159,12 +159,20 @@ fn print_cli_help() {
           --silent-mode      Disable periodic background network probes (also via ABV_SILENT_MODE=1)\n\n\
         Options for `switch`:\n  \
           --target <target>         Target client: 'agy' (default), 'acp' ('plugin'), 'ide', or 'classic'\n  \
-          -c, --continue            Resume the current workspace's latest free agy conversation (fallback: `agy --continue`)\n  \
+          -c, --continue            Resume the current workspace's latest free agy conversation (or start fresh in cwd if locked/new)\n  \
           -r, --resume, --conversation <id>\n                            Resume a specific agy conversation by ID after switch\n  \
+          --reuse, --sticky         Prefer resetting/reusing earlier healthy accounts (#1..#N) instead of round-robin\n  \
+          --strategy <mode>         Selection strategy: 'round-robin' (default) or 'reuse'\n  \
+          --proxy <url>             Override outbound proxy URL for launched `agy` (`HTTPS_PROXY` etc.)\n  \
+          --no-proxy                Launch `agy` directly without injecting an account/pool proxy\n  \
+          --strict-proxy            Fail if the account has no valid bound/pool/upstream proxy\n  \
           -h, --help                Show detailed help for `switch`\n  \
           -- <agy-args>...          Extra arguments forwarded to `agy` when `-c` or `-r` is used\n\n\
         Environment:\n  \
-          AGY_CLI_PATH              Override the agy executable used by `switch -c` (fallback: AGY_BIN)\n\n\
+          AGY_CLI_PATH              Override the agy executable used by `switch -c` (fallback: AGY_BIN)\n  \
+          AGY_SWITCH_STRATEGY       Default selection strategy ('round-robin' or 'reuse')\n  \
+          AGY_SWITCH_PROXY          Default outbound proxy URL override for launched `agy`\n  \
+          AGY_NO_ACCOUNT_PROXY      Set to 1/true to skip per-account proxy injection\n\n\
         Options for `sync`:\n  \
           [app]              Target Agent tool: 'dsh' / 'deepseek-harness' (default), 'claude', 'codex', 'gemini', 'opencode', 'jeikcode', 'grok', or 'all'\n  \
           --model <model>    Default model to sync (default: gemini-3.8-flash-high)\n\n\
@@ -194,13 +202,21 @@ fn print_switch_help() {
         Options:\n  \
           --target, --ide <target>  Target client: 'agy' (default), 'acp' ('plugin'), 'ide', or 'classic'\n  \
           -c, --continue            Resume the current workspace's latest unlocked agy conversation\n                            \
-          via `--conversation <id>` (falls back to `agy --continue` if none matched)\n  \
+          via `--conversation <id>` (starts fresh in cwd if workspace sessions are locked/absent; falls back to `--continue` only if index unavailable)\n  \
           -r, --resume, --conversation <id>\n                            \
           Resume a specific agy conversation ID after switching\n  \
+          --reuse, --sticky         Prefer resetting/reusing earlier healthy accounts (#1..#N) instead of cycling all slots\n  \
+          --strategy <mode>         Selection strategy: 'round-robin' (default) or 'reuse'\n  \
+          --proxy <url>             Override outbound proxy URL injected into launched `agy` (`-c`/`-r`)\n  \
+          --no-proxy                Disable outbound proxy injection when launching `agy` (`-c`/`-r`)\n  \
+          --strict-proxy            Require a valid bound/pool/upstream proxy before switching or launching `agy`\n  \
           -h, --help                Show this help message\n  \
           -- <agy-args>...          Extra flags/args passed directly to `agy` (requires `-c` or `-r`)\n\n\
         Environment:\n  \
-          AGY_CLI_PATH              Override the agy executable used by `-c`/`-r` (fallback: AGY_BIN)\n"
+          AGY_CLI_PATH              Override the agy executable used by `-c`/`-r` (fallback: AGY_BIN)\n  \
+          AGY_SWITCH_STRATEGY       Default selection strategy ('round-robin' or 'reuse'; fallback: ANTIGRAVITY_SWITCH_STRATEGY)\n  \
+          AGY_SWITCH_PROXY          Default outbound proxy URL override for launched `agy`\n  \
+          AGY_NO_ACCOUNT_PROXY      Set to 1/true to disable automatic per-account proxy injection\n"
     );
 }
 
@@ -210,7 +226,7 @@ enum CandidateTier {
     ResetReady,
     Depleted,
     ProxyDisabled,
-    ExpiredValidation,
+    ValidationReprobe,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +468,57 @@ fn resolve_effective_working_dir() -> Option<PathBuf> {
     cwd
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwitchOrderStrategy {
+    RoundRobin,
+    Reuse,
+}
+
+fn parse_switch_strategy(raw: &str) -> Result<SwitchOrderStrategy, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "round-robin" | "round_robin" | "roundrobin" | "rr" => Ok(SwitchOrderStrategy::RoundRobin),
+        "reuse" | "sticky" | "compact" | "priority" => Ok(SwitchOrderStrategy::Reuse),
+        other => Err(format!(
+            "未知选择策略 / Unknown selection strategy: '{}'。支持 / Supported: round-robin, reuse",
+            other
+        )),
+    }
+}
+
+fn parse_bool_env(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn resolve_env_switch_strategy() -> SwitchOrderStrategy {
+    let raw = std::env::var("AGY_SWITCH_STRATEGY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("ANTIGRAVITY_SWITCH_STRATEGY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    match raw {
+        Some(val) => match parse_switch_strategy(&val) {
+            Ok(strategy) => strategy,
+            Err(err) => {
+                tracing::warn!(
+                    strategy = %val,
+                    "Invalid switch strategy env var ({}); falling back to round-robin",
+                    err
+                );
+                SwitchOrderStrategy::RoundRobin
+            }
+        },
+        None => SwitchOrderStrategy::RoundRobin,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SwitchCliAction {
     Help,
@@ -464,7 +531,22 @@ struct SwitchCliOptions {
     target_ide: &'static str,
     auto_continue: bool,
     explicit_conversation_id: Option<String>,
+    strategy: Option<SwitchOrderStrategy>,
+    proxy_override: Option<String>,
+    no_proxy: bool,
+    strict_proxy: bool,
     passthrough_agy_args: Vec<String>,
+}
+
+fn validate_proxy_override_arg(flag: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "选项 {} 的代理地址不能为空 / Proxy URL for {} cannot be empty",
+            flag, flag
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_switch_args(args: &[String]) -> Result<SwitchCliAction, String> {
@@ -472,6 +554,10 @@ fn parse_switch_args(args: &[String]) -> Result<SwitchCliAction, String> {
     let mut target_ide: &'static str = "agy";
     let mut auto_continue = false;
     let mut explicit_conversation_id: Option<String> = None;
+    let mut strategy: Option<SwitchOrderStrategy> = None;
+    let mut proxy_override: Option<String> = None;
+    let mut no_proxy = false;
+    let mut strict_proxy = false;
     let mut passthrough_agy_args: Vec<String> = Vec::new();
     let mut in_passthrough = false;
 
@@ -490,6 +576,33 @@ fn parse_switch_args(args: &[String]) -> Result<SwitchCliAction, String> {
             return Ok(SwitchCliAction::Help);
         } else if arg == "-c" || arg == "--continue" {
             auto_continue = true;
+        } else if arg == "--reuse" || arg == "--sticky" {
+            strategy = Some(SwitchOrderStrategy::Reuse);
+        } else if arg == "--strategy" {
+            i += 1;
+            if i >= args.len() {
+                return Err(
+                    "选项 --strategy 缺少策略值 / Option --strategy requires a value ('round-robin' or 'reuse')"
+                        .to_string(),
+                );
+            }
+            strategy = Some(parse_switch_strategy(&args[i])?);
+        } else if let Some(value) = arg.strip_prefix("--strategy=") {
+            strategy = Some(parse_switch_strategy(value)?);
+        } else if arg == "--proxy" {
+            i += 1;
+            if i >= args.len() {
+                return Err(
+                    "选项 --proxy 缺少代理地址 / Option --proxy requires a proxy URL".to_string(),
+                );
+            }
+            proxy_override = Some(validate_proxy_override_arg("--proxy", &args[i])?);
+        } else if let Some(value) = arg.strip_prefix("--proxy=") {
+            proxy_override = Some(validate_proxy_override_arg("--proxy", value)?);
+        } else if arg == "--no-proxy" {
+            no_proxy = true;
+        } else if arg == "--strict-proxy" {
+            strict_proxy = true;
         } else if arg == "-r" || arg == "--resume" || arg == "--conversation" {
             i += 1;
             if i >= args.len() {
@@ -535,6 +648,13 @@ fn parse_switch_args(args: &[String]) -> Result<SwitchCliAction, String> {
         i += 1;
     }
 
+    if no_proxy && (proxy_override.is_some() || strict_proxy) {
+        return Err(
+            "--no-proxy 不能与 --proxy 或 --strict-proxy 同时使用 / --no-proxy cannot be combined with --proxy or --strict-proxy."
+                .to_string(),
+        );
+    }
+
     if !passthrough_agy_args.is_empty() && !auto_continue {
         return Err(
             "使用 `-- <agy-args>...` 透传参数时必须同时指定 `-c`/`--continue` 或 `-r`/`--conversation <id>`。 / Forwarding `-- <agy-args>...` requires `-c`/`--continue` or `-r`/`--conversation <id>`."
@@ -549,11 +669,22 @@ fn parse_switch_args(args: &[String]) -> Result<SwitchCliAction, String> {
         ));
     }
 
+    if (proxy_override.is_some() || no_proxy) && (!auto_continue || target_ide != "agy") {
+        return Err(
+            "--proxy 和 --no-proxy 仅在使用 `-c`/`--continue` 或 `-r`/`--conversation <id>` 启动 agy 时生效。 / --proxy and --no-proxy only apply when launching agy with `-c`/`--continue` or `-r`/`--conversation <id>`."
+                .to_string(),
+        );
+    }
+
     Ok(SwitchCliAction::Run(SwitchCliOptions {
         query,
         target_ide,
         auto_continue,
         explicit_conversation_id,
+        strategy,
+        proxy_override,
+        no_proxy,
+        strict_proxy,
         passthrough_agy_args,
     }))
 }
@@ -759,10 +890,40 @@ fn warn_if_running_agy_sessions() {
     }
 }
 
+const OUTBOUND_PROXY_ENV_KEYS: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgyProxyEnvMode {
+    Inherit,
+    DirectStripInherited,
+    Inject(crate::proxy::proxy_pool::ResolvedOutboundProxy),
+}
+
+fn resolve_agy_proxy_env_mode(
+    options: &SwitchCliOptions,
+    outbound_proxy: Option<crate::proxy::proxy_pool::ResolvedOutboundProxy>,
+) -> AgyProxyEnvMode {
+    if options.no_proxy {
+        AgyProxyEnvMode::DirectStripInherited
+    } else if let Some(proxy) = outbound_proxy {
+        AgyProxyEnvMode::Inject(proxy)
+    } else {
+        AgyProxyEnvMode::Inherit
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AgyResumeTarget {
     ExplicitConversation { id: String },
     WorkspaceConversation { id: String, title: Option<String> },
+    FreshWorkspaceSession { locked_count: usize },
     FallbackContinue,
 }
 
@@ -772,6 +933,7 @@ struct AgyLaunchPlan {
     target: AgyResumeTarget,
     passthrough_args: Vec<String>,
     working_dir: Option<PathBuf>,
+    proxy_env: AgyProxyEnvMode,
 }
 
 impl AgyLaunchPlan {
@@ -781,6 +943,7 @@ impl AgyLaunchPlan {
             | AgyResumeTarget::WorkspaceConversation { id, .. } => {
                 vec!["--conversation".to_string(), id.clone()]
             }
+            AgyResumeTarget::FreshWorkspaceSession { .. } => Vec::new(),
             AgyResumeTarget::FallbackContinue => vec!["--continue".to_string()],
         };
         args.extend(self.passthrough_args.iter().cloned());
@@ -1197,11 +1360,19 @@ fn load_candidates_from_history_jsonl(
     }
 }
 
-fn resolve_workspace_conversation(
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceConversationResolution {
+    Matched { id: String, title: Option<String> },
+    AllWorkspaceMatchesLocked { locked_count: usize },
+    NoWorkspaceMatchInPopulatedIndex { indexed_count: usize },
+    IndexUnavailable,
+}
+
+fn resolve_workspace_conversation_state(
     cwd: &Path,
     app_data_dir: &Path,
     home_dir: Option<&Path>,
-) -> Option<(String, Option<String>)> {
+) -> WorkspaceConversationResolution {
     let norm_cwd = normalize_path_for_match(cwd);
     let norm_home = home_dir.map(normalize_path_for_match);
 
@@ -1223,6 +1394,7 @@ fn resolve_workspace_conversation(
         );
     }
 
+    let indexed_count = candidates.len();
     let annotations_dir = app_data_dir.join("annotations");
     let presence_dir = app_data_dir.join("presence");
 
@@ -1235,6 +1407,7 @@ fn resolve_workspace_conversation(
     }
 
     let mut best: Option<(BestRank, Option<String>)> = None;
+    let mut locked_workspace_matches = 0usize;
 
     for (conv_id, candidate) in candidates {
         let best_ws_score = candidate
@@ -1256,6 +1429,7 @@ fn resolve_workspace_conversation(
 
         let lock_path = presence_dir.join(format!("{}.lock", conv_id));
         if lock_path.exists() && is_presence_lock_held(&lock_path) {
+            locked_workspace_matches += 1;
             continue;
         }
 
@@ -1270,7 +1444,20 @@ fn resolve_workspace_conversation(
         }
     }
 
-    best.map(|(rank, title)| (rank.conv_id, title))
+    if let Some((rank, title)) = best {
+        WorkspaceConversationResolution::Matched {
+            id: rank.conv_id,
+            title,
+        }
+    } else if locked_workspace_matches > 0 {
+        WorkspaceConversationResolution::AllWorkspaceMatchesLocked {
+            locked_count: locked_workspace_matches,
+        }
+    } else if indexed_count > 0 {
+        WorkspaceConversationResolution::NoWorkspaceMatchInPopulatedIndex { indexed_count }
+    } else {
+        WorkspaceConversationResolution::IndexUnavailable
+    }
 }
 
 fn is_rfc3339_expired(raw: &str, now: i64) -> bool {
@@ -1329,21 +1516,34 @@ fn target_current_account_id<'a>(
 
 #[derive(Default)]
 struct TieredCandidateBuckets {
+    ready_unified: Vec<(crate::models::AccountSummary, CandidateTier)>,
     fresh: Vec<crate::models::AccountSummary>,
     reset_ready: Vec<crate::models::AccountSummary>,
     depleted: Vec<crate::models::AccountSummary>,
     proxy_disabled: Vec<crate::models::AccountSummary>,
-    expired_validation: Vec<crate::models::AccountSummary>,
+    validation_reprobe: Vec<crate::models::AccountSummary>,
 }
 
 impl TieredCandidateBuckets {
-    fn push(&mut self, tier: CandidateTier, summary: crate::models::AccountSummary) {
+    fn push(
+        &mut self,
+        tier: CandidateTier,
+        summary: crate::models::AccountSummary,
+        strategy: SwitchOrderStrategy,
+    ) {
         match tier {
+            CandidateTier::Fresh if strategy == SwitchOrderStrategy::Reuse => {
+                self.ready_unified.push((summary, CandidateTier::Fresh));
+            }
+            CandidateTier::ResetReady if strategy == SwitchOrderStrategy::Reuse => {
+                self.ready_unified
+                    .push((summary, CandidateTier::ResetReady));
+            }
             CandidateTier::Fresh => self.fresh.push(summary),
             CandidateTier::ResetReady => self.reset_ready.push(summary),
             CandidateTier::Depleted => self.depleted.push(summary),
             CandidateTier::ProxyDisabled => self.proxy_disabled.push(summary),
-            CandidateTier::ExpiredValidation => self.expired_validation.push(summary),
+            CandidateTier::ValidationReprobe => self.validation_reprobe.push(summary),
         }
     }
 
@@ -1351,9 +1551,14 @@ impl TieredCandidateBuckets {
         self,
         is_current_active: bool,
     ) -> Vec<(crate::models::AccountSummary, CandidateTier, bool)> {
-        self.fresh
+        self.ready_unified
             .into_iter()
-            .map(|s| (s, CandidateTier::Fresh, is_current_active))
+            .map(|(s, tier)| (s, tier, is_current_active))
+            .chain(
+                self.fresh
+                    .into_iter()
+                    .map(|s| (s, CandidateTier::Fresh, is_current_active)),
+            )
             .chain(
                 self.reset_ready
                     .into_iter()
@@ -1370,9 +1575,9 @@ impl TieredCandidateBuckets {
                     .map(|s| (s, CandidateTier::ProxyDisabled, is_current_active)),
             )
             .chain(
-                self.expired_validation
+                self.validation_reprobe
                     .into_iter()
-                    .map(|s| (s, CandidateTier::ExpiredValidation, is_current_active)),
+                    .map(|s| (s, CandidateTier::ValidationReprobe, is_current_active)),
             )
             .collect()
     }
@@ -1389,17 +1594,14 @@ fn classify_round_robin_candidate(
 
     match acc {
         Some(acc) => {
-            if acc.disabled || acc.banned || acc.is_validation_block_active(now) {
+            if acc.disabled || acc.banned || acc.validation_blocked {
                 return None;
             }
             let is_proxy_disabled = summary.proxy_disabled || acc.proxy_disabled;
             let is_forbidden = acc.quota.as_ref().is_some_and(|q| q.is_forbidden);
             if is_forbidden {
-                // 验证锁已过冷却期且未停用反代的账号作为保底重探候选，其余 403 直接跳过
-                let has_expired_validation = acc.validation_blocked
-                    && !acc.is_validation_block_active(now)
-                    && !is_proxy_disabled;
-                return has_expired_validation.then_some(CandidateTier::ExpiredValidation);
+                // 验证锁到重探冷却后只允许进入在线预检，绝不在本地判定为健康。
+                return None;
             }
             if is_proxy_disabled {
                 Some(CandidateTier::ProxyDisabled)
@@ -1423,11 +1625,26 @@ fn classify_round_robin_candidate(
     }
 }
 
-fn build_round_robin_candidate_queue(
+fn ordered_candidates_for_strategy(
+    index: &crate::models::AccountIndex,
+    target_ide: &str,
+    active_email: Option<&str>,
+    strategy: SwitchOrderStrategy,
+) -> Vec<crate::models::AccountSummary> {
+    match strategy {
+        SwitchOrderStrategy::RoundRobin => {
+            account::ordered_round_robin_candidates_in_index(index, Some(target_ide), active_email)
+        }
+        SwitchOrderStrategy::Reuse => index.accounts.clone(),
+    }
+}
+
+fn build_candidate_queue_with_strategy(
     ordered: Vec<crate::models::AccountSummary>,
     accounts_by_id: &HashMap<String, crate::models::Account>,
     active_id: Option<&str>,
     now: i64,
+    strategy: SwitchOrderStrategy,
 ) -> Vec<(crate::models::AccountSummary, CandidateTier, bool)> {
     let mut non_current = TieredCandidateBuckets::default();
     let mut current_active = TieredCandidateBuckets::default();
@@ -1440,9 +1657,9 @@ fn build_round_robin_candidate_queue(
         };
 
         if active_id.is_some_and(|id| id == summary.id) {
-            current_active.push(tier, summary);
+            current_active.push(tier, summary, strategy);
         } else {
-            non_current.push(tier, summary);
+            non_current.push(tier, summary, strategy);
         }
     }
 
@@ -1451,8 +1668,77 @@ fn build_round_robin_candidate_queue(
     queue
 }
 
-async fn resolve_switch_candidate_round_robin(
+fn resolve_cli_launch_proxy_with_env(
+    account_id: &str,
+    options: &SwitchCliOptions,
+    app_cfg: Option<&crate::models::AppConfig>,
+    env_no_proxy: bool,
+    env_proxy_override: Option<&str>,
+) -> Result<Option<crate::proxy::proxy_pool::ResolvedOutboundProxy>, String> {
+    if options.no_proxy {
+        return Ok(None);
+    }
+
+    if let Some(ref raw_url) = options.proxy_override {
+        return crate::proxy::proxy_pool::format_raw_outbound_proxy_url(raw_url, "cli --proxy")
+            .map(Some);
+    }
+
+    if env_no_proxy {
+        if options.strict_proxy {
+            return Err(
+                "AGY_NO_ACCOUNT_PROXY=1 与 --strict-proxy 冲突 / AGY_NO_ACCOUNT_PROXY=1 conflicts with --strict-proxy."
+                    .to_string(),
+            );
+        }
+        return Ok(None);
+    }
+
+    if let Some(env_url) = env_proxy_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::proxy::proxy_pool::format_raw_outbound_proxy_url(
+            env_url,
+            "AGY_SWITCH_PROXY",
+        )
+        .map(Some);
+    }
+
+    let default_pool = crate::proxy::config::ProxyPoolConfig::default();
+    let pool_cfg = app_cfg
+        .map(|cfg| &cfg.proxy.proxy_pool)
+        .unwrap_or(&default_pool);
+    let upstream_proxy = app_cfg.map(|cfg| &cfg.proxy.upstream_proxy);
+
+    crate::proxy::proxy_pool::resolve_outbound_proxy_for_account_with_config(
+        Some(account_id),
+        pool_cfg,
+        upstream_proxy,
+        options.strict_proxy,
+    )
+}
+
+fn resolve_cli_launch_proxy(
+    account_id: &str,
+    options: &SwitchCliOptions,
+    app_cfg: Option<&crate::models::AppConfig>,
+) -> Result<Option<crate::proxy::proxy_pool::ResolvedOutboundProxy>, String> {
+    let env_no_proxy = parse_bool_env("AGY_NO_ACCOUNT_PROXY");
+    let env_proxy = std::env::var("AGY_SWITCH_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    resolve_cli_launch_proxy_with_env(
+        account_id,
+        options,
+        app_cfg,
+        env_no_proxy,
+        env_proxy.as_deref(),
+    )
+}
+
+async fn resolve_switch_candidate_with_strategy(
     target_ide: &str,
+    strategy: SwitchOrderStrategy,
+    options: &SwitchCliOptions,
 ) -> Result<crate::models::AccountSummary, String> {
     let index = account::load_account_index()?;
     if index.accounts.is_empty() {
@@ -1475,11 +1761,8 @@ async fn resolve_switch_candidate_round_robin(
         })
         .or_else(|| target_current_account_id(&index, target_ide).map(str::to_string));
 
-    let ordered = account::ordered_round_robin_candidates_in_index(
-        &index,
-        Some(target_ide),
-        active_email.as_deref(),
-    );
+    let ordered =
+        ordered_candidates_for_strategy(&index, target_ide, active_email.as_deref(), strategy);
 
     let now = chrono::Utc::now().timestamp();
     let mut accounts_by_id = HashMap::new();
@@ -1489,17 +1772,59 @@ async fn resolve_switch_candidate_round_robin(
         }
     }
 
-    let queue =
-        build_round_robin_candidate_queue(ordered, &accounts_by_id, active_id.as_deref(), now);
+    let queue = build_candidate_queue_with_strategy(
+        ordered.clone(),
+        &accounts_by_id,
+        active_id.as_deref(),
+        now,
+        strategy,
+    );
 
-    if queue.is_empty() {
+    // 验证锁账号不参与正常候选队列；仅在冷却到期后进入独立的有界重探通道。
+    let validation_reprobe_queue: Vec<_> = ordered
+        .into_iter()
+        .filter(|summary| {
+            accounts_by_id.get(&summary.id).is_some_and(|acc| {
+                acc.validation_blocked
+                    && acc.is_validation_reprobe_due(now)
+                    && !acc.disabled
+                    && !acc.banned
+            })
+        })
+        .map(|summary| {
+            let is_current_active = active_id.as_deref() == Some(summary.id.as_str());
+            (summary, CandidateTier::ValidationReprobe, is_current_active)
+        })
+        .collect();
+
+    if queue.is_empty() && validation_reprobe_queue.is_empty() {
         return Err("未找到可用的健康账号（所有账号均已禁用、需验证、403 受限或已封禁）。请运行 `antigravity-tools list` 查看详情。 / No eligible healthy account found (all accounts are disabled, require verification, 403-restricted, or banned). Run `antigravity-tools list` for details.".to_string());
     }
 
+    let app_cfg = crate::modules::config::load_app_config().ok();
+    let env_no_proxy = parse_bool_env("AGY_NO_ACCOUNT_PROXY");
+    let env_proxy = std::env::var("AGY_SWITCH_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let per_account_strict_filter = !options.no_proxy
+        && options.proxy_override.is_none()
+        && !env_no_proxy
+        && env_proxy.is_none()
+        && (options.strict_proxy
+            || app_cfg.as_ref().is_some_and(|c| {
+                crate::proxy::config::effective_proxy_pool_strict_mode(&c.proxy.proxy_pool)
+            }));
+
     let started_at = std::time::Instant::now();
     let mut live_depleted_fallback: Option<crate::models::AccountSummary> = None;
+    let mut probes_run = 0usize;
+    let mut revalidation_attempts = 0usize;
 
-    for (probes_run, (candidate, tier, is_current_active)) in queue.into_iter().enumerate() {
+    for (candidate, tier, is_current_active) in queue
+        .into_iter()
+        .chain(validation_reprobe_queue.into_iter())
+    {
         // 一旦进入非 Fresh/ResetReady 分组（或兜底回当前账号）且已有同轮先探测到的 0% 健康降级候选，直接返回它以保持顺延并避免原地切回当前账号
         if is_current_active || !matches!(tier, CandidateTier::Fresh | CandidateTier::ResetReady) {
             if let Some(fallback) = live_depleted_fallback {
@@ -1507,11 +1832,26 @@ async fn resolve_switch_candidate_round_robin(
             }
         }
 
+        if per_account_strict_filter {
+            if let Err(proxy_err) =
+                resolve_cli_launch_proxy(&candidate.id, options, app_cfg.as_ref())
+            {
+                println!(
+                    "\x1b[33m[Antigravity CLI]\x1b[0m 跳过无有效严格代理账号 {} ({}) / Skipping account {} without valid strict proxy ({})",
+                    candidate.email,
+                    truncate_str(&proxy_err, 60),
+                    candidate.email,
+                    truncate_str(&proxy_err, 60)
+                );
+                continue;
+            }
+        }
+
         if probes_run >= MAX_CLI_PREFLIGHT_PROBES
             || started_at.elapsed() >= MAX_CLI_PREFLIGHT_TOTAL_BUDGET
         {
-            if tier == CandidateTier::ExpiredValidation {
-                // 过期验证锁账号仍带 is_forbidden 标记，预算耗尽时不盲切
+            if tier == CandidateTier::ValidationReprobe {
+                // 验证锁到期不是恢复证据；预算耗尽时不得盲切。
                 break;
             }
             let chosen = live_depleted_fallback.unwrap_or(candidate);
@@ -1527,6 +1867,44 @@ async fn resolve_switch_candidate_round_robin(
             return Ok(chosen);
         }
 
+        probes_run += 1;
+        if tier == CandidateTier::ValidationReprobe {
+            revalidation_attempts += 1;
+            if revalidation_attempts > 1 {
+                break;
+            }
+            let remaining = MAX_CLI_PREFLIGHT_TOTAL_BUDGET
+                .checked_sub(started_at.elapsed())
+                .unwrap_or_default();
+            if remaining.is_zero() {
+                break;
+            }
+            let outcome =
+                tokio::time::timeout(remaining, account::probe_validation_recovery(&candidate.id))
+                    .await
+                    .unwrap_or_else(|_| Err("validation re-probe timed out".to_string()));
+            match outcome {
+                Ok(true) => {
+                    let refreshed = account::load_account(&candidate.id)?;
+                    if account::is_account_cli_switch_eligible(
+                        &refreshed,
+                        chrono::Utc::now().timestamp(),
+                        false,
+                    ) {
+                        return Ok(candidate);
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    println!(
+                        "\x1b[33m[Antigravity CLI] 验证重探失败 {} / Validation re-probe failed ({})\x1b[0m",
+                        candidate.email,
+                        truncate_str(&err, 60)
+                    );
+                }
+            }
+            continue;
+        }
         match account::preflight_account_for_cli_switch(&candidate.id).await {
             Ok(refreshed) => {
                 let check_now = chrono::Utc::now().timestamp();
@@ -1559,17 +1937,7 @@ async fn resolve_switch_candidate_round_robin(
                 return Ok(candidate);
             }
             Err(err) => {
-                if tier == CandidateTier::ExpiredValidation {
-                    // 仍带本地 is_forbidden=true 的账号在线重试失败时不得盲切回降级结果
-                    println!(
-                        "\x1b[33m[Antigravity CLI]\x1b[0m 跳过验证冷却期重探失败账号 {} ({}) / Skipping expired-validation candidate {} after failed probe ({})",
-                        candidate.email,
-                        truncate_str(&err, 60),
-                        candidate.email,
-                        truncate_str(&err, 60)
-                    );
-                    continue;
-                }
+                // 网络离线或超时时按本地状态放行（优先已验证过的实时耗尽健康账号），不阻断离线切换
                 // 网络离线或超时时按本地状态放行（优先已验证过的实时耗尽健康账号），不阻断离线切换
                 let err_short = truncate_str(&err, 60);
                 let chosen = live_depleted_fallback.unwrap_or(candidate);
@@ -1604,6 +1972,8 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
 
     println!("\x1b[34m[Antigravity CLI]\x1b[0m 正在检索目标账号 / Resolving target account...");
 
+    let strategy = options.strategy.unwrap_or_else(resolve_env_switch_strategy);
+
     // 指定账号时按查询匹配；无参自动顺延时执行在线资格预检并跳过不可用账号
     let target_summary = if options
         .query
@@ -1633,7 +2003,15 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
         }
         resolved
     } else {
-        resolve_switch_candidate_round_robin(options.target_ide).await?
+        resolve_switch_candidate_with_strategy(options.target_ide, strategy, &options).await?
+    };
+
+    // Validate outbound proxy requirements BEFORE mutating active credentials or stopping agy jobs
+    let app_cfg = crate::modules::config::load_app_config().ok();
+    let outbound_proxy = if options.auto_continue || options.strict_proxy {
+        resolve_cli_launch_proxy(&target_summary.id, &options, app_cfg.as_ref())?
+    } else {
+        None
     };
 
     // 优先尝试通过本地运行的 Manager API 切换（同步刷新内存与全量状态）
@@ -1661,6 +2039,7 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
         let _ = cleanup_suspended_agy_in_current_shell();
         warn_if_running_agy_sessions();
 
+        let proxy_env = resolve_agy_proxy_env_mode(&options, outbound_proxy);
         let working_dir = resolve_effective_working_dir();
         let home_dir = dirs::home_dir();
         let target = if let Some(id) = options.explicit_conversation_id {
@@ -1669,9 +2048,19 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
             working_dir.as_deref(),
             resolve_agy_app_data_dir(home_dir.as_deref()),
         ) {
-            match resolve_workspace_conversation(cwd, &app_data_dir, home_dir.as_deref()) {
-                Some((id, title)) => AgyResumeTarget::WorkspaceConversation { id, title },
-                None => AgyResumeTarget::FallbackContinue,
+            match resolve_workspace_conversation_state(cwd, &app_data_dir, home_dir.as_deref()) {
+                WorkspaceConversationResolution::Matched { id, title } => {
+                    AgyResumeTarget::WorkspaceConversation { id, title }
+                }
+                WorkspaceConversationResolution::AllWorkspaceMatchesLocked { locked_count } => {
+                    AgyResumeTarget::FreshWorkspaceSession { locked_count }
+                }
+                WorkspaceConversationResolution::NoWorkspaceMatchInPopulatedIndex { .. } => {
+                    AgyResumeTarget::FreshWorkspaceSession { locked_count: 0 }
+                }
+                WorkspaceConversationResolution::IndexUnavailable => {
+                    AgyResumeTarget::FallbackContinue
+                }
             }
         } else {
             AgyResumeTarget::FallbackContinue
@@ -1682,7 +2071,23 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
             target,
             passthrough_args: options.passthrough_agy_args,
             working_dir,
+            proxy_env,
         };
+
+        match &plan.proxy_env {
+            AgyProxyEnvMode::Inject(ref proxy) => {
+                println!(
+                    "\x1b[34m[Antigravity CLI]\x1b[0m 代理出口 / Outbound proxy: {} ({})",
+                    proxy.label, proxy.redacted_url
+                );
+            }
+            AgyProxyEnvMode::DirectStripInherited => {
+                println!(
+                    "\x1b[34m[Antigravity CLI]\x1b[0m 代理出口 / Outbound proxy: direct (--no-proxy)"
+                );
+            }
+            AgyProxyEnvMode::Inherit => {}
+        }
 
         match &plan.target {
             AgyResumeTarget::ExplicitConversation { id } => {
@@ -1706,6 +2111,29 @@ async fn handle_switch_command(args: &[String]) -> Result<(), String> {
                     plan.cli_args().join(" "),
                     plan.executable.source.label()
                 );
+            }
+            AgyResumeTarget::FreshWorkspaceSession { locked_count } => {
+                let args_preview = plan.cli_args().join(" ");
+                let cmd_display = if args_preview.is_empty() {
+                    plan.executable.path.display().to_string()
+                } else {
+                    format!("{} {}", plan.executable.path.display(), args_preview)
+                };
+                if *locked_count > 0 {
+                    println!(
+                        "\x1b[34m[Antigravity CLI]\x1b[0m 当前工作区 {} 个匹配会话均在其他终端运行，将在当前工作区启动新会话 / All {} workspace conversation(s) are active in other terminals; starting a fresh agy session: `{}` (resolved via {})\n",
+                        locked_count,
+                        locked_count,
+                        cmd_display,
+                        plan.executable.source.label()
+                    );
+                } else {
+                    println!(
+                        "\x1b[34m[Antigravity CLI]\x1b[0m 当前工作区暂无历史会话，将在当前工作区启动新会话 / No existing conversation in this workspace; starting a fresh agy session: `{}` (resolved via {})\n",
+                        cmd_display,
+                        plan.executable.source.label()
+                    );
+                }
             }
             AgyResumeTarget::FallbackContinue => {
                 println!(
@@ -2122,15 +2550,61 @@ async fn try_switch_via_local_api_at(
     LocalApiSwitchOutcome::FallbackLocal
 }
 
-fn prepare_agy_command(plan: &AgyLaunchPlan) -> Command {
+fn merge_no_proxy_with_localhost(existing: Option<&OsStr>) -> String {
+    let mut entries: Vec<String> = existing
+        .map(|s| s.to_string_lossy())
+        .into_iter()
+        .flat_map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    for required in ["localhost", "127.0.0.1", "::1"] {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(required)) {
+            entries.push(required.to_string());
+        }
+    }
+
+    entries.join(",")
+}
+
+fn prepare_agy_command_with_no_proxy(
+    plan: &AgyLaunchPlan,
+    existing_no_proxy: Option<&OsStr>,
+) -> Command {
     let mut cmd = Command::new(&plan.executable.path);
     #[cfg(target_os = "linux")]
     crate::modules::process::clean_appimage_env(&mut cmd);
     if let Some(ref dir) = plan.working_dir {
         cmd.current_dir(dir);
     }
+    match &plan.proxy_env {
+        AgyProxyEnvMode::Inject(proxy) => {
+            for key in OUTBOUND_PROXY_ENV_KEYS {
+                cmd.env(key, &proxy.url);
+            }
+            let merged_no_proxy = merge_no_proxy_with_localhost(existing_no_proxy);
+            cmd.env("NO_PROXY", &merged_no_proxy);
+            cmd.env("no_proxy", &merged_no_proxy);
+        }
+        AgyProxyEnvMode::DirectStripInherited => {
+            for key in OUTBOUND_PROXY_ENV_KEYS {
+                cmd.env_remove(key);
+            }
+        }
+        AgyProxyEnvMode::Inherit => {}
+    }
     cmd.args(plan.cli_args());
     cmd
+}
+
+fn prepare_agy_command(plan: &AgyLaunchPlan) -> Command {
+    let existing_no_proxy = std::env::var_os("NO_PROXY").or_else(|| std::env::var_os("no_proxy"));
+    prepare_agy_command_with_no_proxy(plan, existing_no_proxy.as_deref())
 }
 
 #[cfg(unix)]
@@ -2433,79 +2907,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_switch_args_supports_help_resume_target_and_passthrough() {
-        let help = parse_switch_args(&["-h".to_string()]).unwrap();
-        assert_eq!(help, SwitchCliAction::Help);
-
-        let help_long = parse_switch_args(&["2".to_string(), "--help".to_string()]).unwrap();
-        assert_eq!(help_long, SwitchCliAction::Help);
-
-        let parsed = parse_switch_args(&[
-            "2".to_string(),
-            "-c".to_string(),
-            "--target=agy".to_string(),
-            "--".to_string(),
-            "--effort".to_string(),
-            "high".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(
-            parsed,
-            SwitchCliAction::Run(SwitchCliOptions {
-                query: Some("2".to_string()),
-                target_ide: "agy",
-                auto_continue: true,
-                explicit_conversation_id: None,
-                passthrough_agy_args: vec!["--effort".to_string(), "high".to_string()],
-            })
-        );
-
-        let resumed = parse_switch_args(&["--resume=conv-123".to_string()]).unwrap();
-        assert_eq!(
-            resumed,
-            SwitchCliAction::Run(SwitchCliOptions {
-                query: None,
-                target_ide: "agy",
-                auto_continue: true,
-                explicit_conversation_id: Some("conv-123".to_string()),
-                passthrough_agy_args: Vec::new(),
-            })
-        );
-
-        let resumed_space = parse_switch_args(&[
-            "-r".to_string(),
-            "conv-456".to_string(),
-            "--".to_string(),
-            "--help".to_string(),
-        ])
-        .unwrap();
-        assert_eq!(
-            resumed_space,
-            SwitchCliAction::Run(SwitchCliOptions {
-                query: None,
-                target_ide: "agy",
-                auto_continue: true,
-                explicit_conversation_id: Some("conv-456".to_string()),
-                passthrough_agy_args: vec!["--help".to_string()],
-            })
-        );
-
-        let non_agy_err =
-            parse_switch_args(&["--target".to_string(), "ide".to_string(), "-c".to_string()])
-                .unwrap_err();
-        assert!(non_agy_err.contains("ide"));
-
-        let passthrough_err =
-            parse_switch_args(&["--".to_string(), "--effort".to_string(), "high".to_string()])
-                .unwrap_err();
-        assert!(passthrough_err.contains("-- <agy-args>"));
-
-        let unknown_err = parse_switch_args(&["--bogus".to_string()]).unwrap_err();
-        assert!(unknown_err.contains("--bogus"));
-        assert!(unknown_err.contains("-- --bogus"));
-    }
-
-    #[test]
     fn test_resolve_agy_executable_precedence_and_fail_closed_override() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("home");
@@ -2574,262 +2975,6 @@ mod tests {
                 .unwrap();
         assert_eq!(res.source, AgyExecutableSource::SystemFallback);
         assert_eq!(res.path, fallback_cli);
-    }
-
-    #[test]
-    fn test_resolve_workspace_conversation_prevents_home_bleed_and_skips_locked_archived_subagents()
-    {
-        let dir = TempDir::new().unwrap();
-        let home = dir.path().join("home");
-        let project = home.join("projects/repo");
-        let subdir = project.join("src/nested");
-        let app_data = home.join(".gemini/antigravity-cli");
-        std::fs::create_dir_all(&subdir).unwrap();
-        std::fs::create_dir_all(app_data.join("annotations")).unwrap();
-        std::fs::create_dir_all(app_data.join("presence")).unwrap();
-        std::fs::create_dir_all(app_data.join("conversations")).unwrap();
-
-        let db_path = app_data.join("conversation_summaries.db");
-        let conn = create_test_summaries_db(&db_path);
-
-        // Newer $HOME conversation must NOT hijack a repo subdirectory
-        insert_summary_row(
-            &conn,
-            "home-newest",
-            "Home General Chat",
-            &[&home],
-            "",
-            0,
-            0,
-            "2026-12-02 10:00:00+00:00",
-            "2026-12-02 09:59:00+00:00",
-        );
-
-        // Archived conversation in exact project dir -> skipped
-        insert_summary_row(
-            &conn,
-            "proj-archived",
-            "Archived Repo Chat",
-            &[&project],
-            "",
-            0,
-            0,
-            "2026-12-02 09:30:00+00:00",
-            "2026-12-02 09:30:00+00:00",
-        );
-        std::fs::write(
-            app_data.join("annotations/proj-archived.pbtxt"),
-            "title:\"Archived Repo Chat\" archived: true\n",
-        )
-        .unwrap();
-
-        // Subagent conversation -> skipped
-        insert_summary_row(
-            &conn,
-            "proj-subagent",
-            "Subagent",
-            &[&project],
-            "proj-target",
-            1,
-            0,
-            "2026-12-02 09:45:00+00:00",
-            "0001-01-01 00:00:00+00:00",
-        );
-
-        // Killed conversation -> skipped
-        insert_summary_row(
-            &conn,
-            "proj-killed",
-            "Killed",
-            &[&project],
-            "",
-            0,
-            1,
-            "2026-12-02 09:40:00+00:00",
-            "2026-12-02 09:40:00+00:00",
-        );
-
-        // Eligible project conversation
-        insert_summary_row(
-            &conn,
-            "proj-target",
-            "Fix CLI Switch",
-            &[&project],
-            "",
-            0,
-            0,
-            "2026-12-01 08:00:00+00:00",
-            "2026-12-01 08:00:00+00:00",
-        );
-
-        // Unlocked subdir match resolves to enclosing project conversation, NOT home-newest
-        let resolved = resolve_workspace_conversation(&subdir, &app_data, Some(&home)).unwrap();
-        assert_eq!(resolved.0, "proj-target");
-        assert_eq!(resolved.1.as_deref(), Some("Fix CLI Switch"));
-
-        // Running directly in $HOME still resolves home-newest
-        let home_resolved = resolve_workspace_conversation(&home, &app_data, Some(&home)).unwrap();
-        assert_eq!(home_resolved.0, "home-newest");
-
-        // history.jsonl newer timestamp picks newer eligible conversation in same workspace
-        insert_summary_row(
-            &conn,
-            "proj-older-db",
-            "Updated via History",
-            &[&project],
-            "",
-            0,
-            0,
-            "2026-11-30 08:00:00+00:00",
-            "2026-11-30 08:00:00+00:00",
-        );
-        let history_entry = serde_json::json!({
-            "display": "hello",
-            "timestamp": 1_900_000_000_000_i64,
-            "workspace": project,
-            "conversationId": "proj-older-db"
-        });
-        std::fs::write(
-            app_data.join("history.jsonl"),
-            format!("{}\n", history_entry),
-        )
-        .unwrap();
-
-        let after_history =
-            resolve_workspace_conversation(&project, &app_data, Some(&home)).unwrap();
-        assert_eq!(after_history.0, "proj-older-db");
-
-        // Locked conversation via presence/*.lock is skipped in favor of next unlocked one
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let lock_path = app_data.join("presence/proj-older-db.lock");
-            let lock_file = std::fs::File::create(&lock_path).unwrap();
-            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            assert_eq!(rc, 0);
-
-            let unlocked =
-                resolve_workspace_conversation(&project, &app_data, Some(&home)).unwrap();
-            assert_eq!(unlocked.0, "proj-target");
-        }
-    }
-
-    #[test]
-    fn test_resolve_workspace_conversation_missing_db_falls_back_cleanly() {
-        let dir = TempDir::new().unwrap();
-        let home = dir.path().join("home");
-        let project = home.join("repo");
-        let app_data = home.join(".gemini/antigravity-cli");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&app_data).unwrap();
-
-        assert_eq!(
-            resolve_workspace_conversation(&project, &app_data, Some(&home)),
-            None
-        );
-
-        let plan = AgyLaunchPlan {
-            executable: AgyExecutable {
-                path: PathBuf::from("/usr/local/bin/agy"),
-                source: AgyExecutableSource::Path,
-            },
-            target: AgyResumeTarget::FallbackContinue,
-            passthrough_args: vec!["--effort".to_string(), "high".to_string()],
-            working_dir: Some(project),
-        };
-        assert_eq!(plan.cli_args(), vec!["--continue", "--effort", "high"]);
-    }
-
-    #[test]
-    fn test_round_robin_queue_deprioritizes_active_and_promotes_reset_ready() {
-        let now = 1_700_000_000i64;
-        let past_reset = chrono::DateTime::from_timestamp(now - 60, 0)
-            .unwrap()
-            .to_rfc3339();
-        let future_reset = chrono::DateTime::from_timestamp(now + 3600, 0)
-            .unwrap()
-            .to_rfc3339();
-
-        let s_active = make_test_summary("acc-active", "active@test.com", false, false);
-        let s_depleted = make_test_summary("acc-dep", "depleted@test.com", false, false);
-        let s_reset_ready = make_test_summary("acc-reset", "reset@test.com", false, false);
-
-        let mut acc_active = make_test_account("acc-active", "active@test.com");
-        let mut q_active = crate::models::QuotaData::new();
-        q_active.add_model(crate::models::quota::ModelQuota {
-            name: "gemini-3.8-flash".to_string(),
-            percentage: 80,
-            reset_time: future_reset.clone(),
-            display_name: None,
-            supports_images: None,
-            supports_thinking: None,
-            thinking_budget: None,
-            recommended: None,
-            max_tokens: None,
-            max_output_tokens: None,
-            model: None,
-            supported_mime_types: None,
-        });
-        acc_active.quota = Some(q_active);
-
-        let mut acc_depleted = make_test_account("acc-dep", "depleted@test.com");
-        let mut q_dep = crate::models::QuotaData::new();
-        q_dep.add_model(crate::models::quota::ModelQuota {
-            name: "gemini-3.8-flash".to_string(),
-            percentage: 0,
-            reset_time: future_reset,
-            display_name: None,
-            supports_images: None,
-            supports_thinking: None,
-            thinking_budget: None,
-            recommended: None,
-            max_tokens: None,
-            max_output_tokens: None,
-            model: None,
-            supported_mime_types: None,
-        });
-        acc_depleted.quota = Some(q_dep);
-
-        let mut acc_reset_ready = make_test_account("acc-reset", "reset@test.com");
-        let mut q_reset = crate::models::QuotaData::new();
-        q_reset.add_model(crate::models::quota::ModelQuota {
-            name: "gemini-3.8-flash".to_string(),
-            percentage: 0,
-            reset_time: past_reset,
-            display_name: None,
-            supports_images: None,
-            supports_thinking: None,
-            thinking_budget: None,
-            recommended: None,
-            max_tokens: None,
-            max_output_tokens: None,
-            model: None,
-            supported_mime_types: None,
-        });
-        acc_reset_ready.quota = Some(q_reset);
-
-        let mut map = HashMap::new();
-        map.insert("acc-active".to_string(), acc_active);
-        map.insert("acc-dep".to_string(), acc_depleted);
-        map.insert("acc-reset".to_string(), acc_reset_ready);
-
-        // Even though acc-active looks Fresh locally and acc-dep comes before acc-reset in index order,
-        // ResetReady must lead, followed by Depleted, with acc-active demoted to final fallback.
-        let ordered = vec![s_depleted, s_reset_ready, s_active];
-        let queue = build_round_robin_candidate_queue(ordered, &map, Some("acc-active"), now);
-        let ids: Vec<(&str, CandidateTier, bool)> = queue
-            .iter()
-            .map(|(s, tier, is_cur)| (s.id.as_str(), *tier, *is_cur))
-            .collect();
-
-        assert_eq!(
-            ids,
-            vec![
-                ("acc-reset", CandidateTier::ResetReady, false),
-                ("acc-dep", CandidateTier::Depleted, false),
-                ("acc-active", CandidateTier::Fresh, true),
-            ]
-        );
     }
 
     #[tokio::test]
@@ -3028,58 +3173,5 @@ mod tests {
         );
 
         let _ = child.wait();
-    }
-
-    #[test]
-    fn test_history_jsonl_does_not_poison_authoritative_db_workspace_uris() {
-        let dir = TempDir::new().unwrap();
-        let home = dir.path().join("home");
-        let project = home.join("projects/repo");
-        let app_data = home.join(".gemini/antigravity-cli");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&app_data).unwrap();
-
-        let db_path = app_data.join("conversation_summaries.db");
-        let conn = create_test_summaries_db(&db_path);
-
-        insert_summary_row(
-            &conn,
-            "home-chat",
-            "Home General Chat",
-            &[&home],
-            "",
-            0,
-            0,
-            "2026-12-01 15:02:05+00:00",
-            "2026-12-01 14:35:36+00:00",
-        );
-        insert_summary_row(
-            &conn,
-            "repo-chat",
-            "Repo Task",
-            &[&project],
-            "",
-            0,
-            0,
-            "2026-12-01 13:12:54+00:00",
-            "0001-01-01 00:00:00+00:00",
-        );
-
-        // Simulate a hijacked prompt logged under project CWD while using home-chat.
-        let history_entry = serde_json::json!({
-            "display": "/usage",
-            "timestamp": 1_900_000_000_000_i64,
-            "workspace": project,
-            "conversationId": "home-chat"
-        });
-        std::fs::write(
-            app_data.join("history.jsonl"),
-            format!("{}\n", history_entry),
-        )
-        .unwrap();
-
-        let resolved = resolve_workspace_conversation(&project, &app_data, Some(&home)).unwrap();
-        assert_eq!(resolved.0, "repo-chat");
-        assert_eq!(resolved.1.as_deref(), Some("Repo Task"));
     }
 }

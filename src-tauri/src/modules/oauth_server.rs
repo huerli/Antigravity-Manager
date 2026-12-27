@@ -241,6 +241,8 @@ async fn ensure_oauth_flow_prepared(
     requested_client_key: Option<String>,
     proxy_options: AddAccountProxyOptions,
 ) -> Result<String, String> {
+    let requested_client_key =
+        oauth::resolve_login_client_key(requested_client_key.as_deref()).map(str::to_owned);
     let mut normalized_options = proxy_options.normalized();
     let validated_proxy_id =
         crate::proxy::proxy_pool::validate_add_account_proxy_options(&normalized_options).await?;
@@ -782,6 +784,8 @@ pub fn prepare_oauth_flow_manually_with_options(
 ) -> Result<String, String> {
     let normalized_options = proxy_options.normalized();
 
+    let oauth_client_key =
+        oauth::resolve_login_client_key(oauth_client_key.as_deref()).map(str::to_owned);
     // 1. Check if we can reuse existing flow state (updating proxy_options in place)
     if let Ok(mut lock) = get_oauth_flow_state().lock() {
         if let Some(s) = lock.as_mut() {

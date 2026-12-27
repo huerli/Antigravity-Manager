@@ -12,8 +12,9 @@ export function sanitizeAccountForCache(account: Account): Account {
     const {
         id_token: _idToken,
         session_id: _sessionId,
+        channel_tokens: _channelTokens,
         ...restToken
-    } = account.token as TokenData & { id_token?: unknown; session_id?: unknown };
+    } = account.token as TokenData & { id_token?: unknown; session_id?: unknown; channel_tokens?: unknown };
 
     return {
         ...account,

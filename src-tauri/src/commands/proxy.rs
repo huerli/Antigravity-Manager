@@ -387,6 +387,7 @@ pub async fn ensure_admin_server(
         Some(config.experimental.enable_global_compaction_strip),
     );
     crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
+    crate::proxy::config::set_auto_ban_probe_on_quota(config.experimental.auto_ban_probe_on_quota);
 
     // Ensure monitor exists
     let monitor = {
@@ -549,6 +550,7 @@ pub async fn ensure_admin_server(
         Some(config.experimental.enable_global_compaction_strip),
     );
     crate::proxy::config::set_request_type_mode(&config.experimental.request_type_mode);
+    crate::proxy::config::set_auto_ban_probe_on_quota(config.experimental.auto_ban_probe_on_quota);
 
     Ok(())
 }
@@ -865,8 +867,8 @@ pub async fn export_proxy_logs_json(file_path: String, json_data: String) -> Res
     tokio::task::spawn_blocking(move || {
         use std::io::{BufWriter, Write};
 
-        let logs: Vec<serde_json::Value> = serde_json::from_str(&json_data)
-            .map_err(|e| format!("Failed to parse JSON: {}", e))?;
+        let logs: Vec<serde_json::Value> =
+            serde_json::from_str(&json_data).map_err(|e| format!("Failed to parse JSON: {}", e))?;
         drop(json_data);
         let count = logs.len();
 

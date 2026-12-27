@@ -266,7 +266,7 @@ pub async fn import_from_custom_db_path(path_str: String) -> Result<Account, Str
 
     crate::modules::logger::log_info(&format!("Successfully retrieved account info: {}", email));
 
-    let token_data = TokenData::new(
+    let mut token_data = TokenData::new(
         token_resp.access_token,
         refresh_token,
         token_resp.expires_in,
@@ -277,6 +277,7 @@ pub async fn import_from_custom_db_path(path_str: String) -> Result<Account, Str
         token_resp.id_token,
     )
     .with_oauth_client_key(token_resp.oauth_client_key);
+    token_data.normalize_consumer_unified_client();
     // 4. Add or update account
     account::upsert_account(email.clone(), user_info.name, token_data)
 }
@@ -301,7 +302,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                         Ok(info) => info.email,
                         Err(_) => "Unknown".to_string(),
                     };
-                    let token_data = TokenData::new(
+                    let mut token_data = TokenData::new(
                         token_resp.access_token,
                         refresh_token,
                         token_resp.expires_in,
@@ -312,6 +313,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                         token_resp.id_token,
                     )
                     .with_oauth_client_key(token_resp.oauth_client_key);
+                    token_data.normalize_consumer_unified_client();
 
                     if let Ok(acc) = account::upsert_account(email, None, token_data) {
                         imported_accounts.push(acc);
@@ -341,7 +343,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                     Ok(info) => info.email,
                     Err(_) => "Unknown".to_string(),
                 };
-                let token_data = TokenData::new(
+                let mut token_data = TokenData::new(
                     token_resp.access_token,
                     refresh_token,
                     token_resp.expires_in,
@@ -352,6 +354,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                     token_resp.id_token,
                 )
                 .with_oauth_client_key(token_resp.oauth_client_key);
+                token_data.normalize_consumer_unified_client();
 
                 if let Ok(acc) = account::upsert_account(email, None, token_data) {
                     imported_accounts.push(acc);
@@ -372,7 +375,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                     Ok(info) => info.email,
                     Err(_) => "Unknown".to_string(),
                 };
-                let token_data = TokenData::new(
+                let mut token_data = TokenData::new(
                     token_resp.access_token,
                     refresh_token,
                     token_resp.expires_in,
@@ -383,6 +386,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                     token_resp.id_token,
                 )
                 .with_oauth_client_key(token_resp.oauth_client_key);
+                token_data.normalize_consumer_unified_client();
 
                 if let Ok(acc) = account::upsert_account(email, None, token_data) {
                     imported_accounts.push(acc);
@@ -414,7 +418,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                             Ok(info) => info.email,
                             Err(_) => "Unknown".to_string(),
                         };
-                        let token_data = TokenData::new(
+                        let mut token_data = TokenData::new(
                             token_resp.access_token,
                             refresh_token,
                             token_resp.expires_in,
@@ -425,6 +429,7 @@ pub async fn import_all_local_accounts(target_ide: Option<&str>) -> Result<Vec<A
                             token_resp.id_token,
                         )
                         .with_oauth_client_key(token_resp.oauth_client_key);
+                        token_data.normalize_consumer_unified_client();
 
                         if let Ok(acc) = account::upsert_account(email, None, token_data) {
                             imported_accounts.push(acc);

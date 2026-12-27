@@ -1,9 +1,10 @@
 use crate::models::DeviceProfile;
 use crate::modules::{account, logger, process};
 use chrono::Local;
-use rand::{distributions::Alphanumeric, Rng};
+use rand::Rng;
 use rusqlite::Connection;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -270,8 +271,10 @@ pub fn write_profile(storage_path: &Path, profile: &DeviceProfile) -> Result<(),
         .map_err(|e| format!("write_failed ({:?}): {}", storage_path, e))?;
     logger::log_info(&format!("device_profile_written to {:?}", storage_path));
 
-    // Sync ItemTable.storage.serviceMachineId in state.vscdb
+    // Sync ItemTable.storage.serviceMachineId and telemetry.serviceMachineId in state.vscdb
     let _ = sync_state_service_machine_id_value(storage_path, &profile.dev_device_id);
+    // Sync app-root machineid / .updaterId files when present alongside User/globalStorage/storage.json
+    sync_app_root_machine_files(storage_path, profile);
     Ok(())
 }
 
@@ -359,6 +362,63 @@ fn state_db_path_for(storage_path: &Path) -> Result<PathBuf, String> {
         .ok_or_else(|| "failed_to_get_storage_parent_dir".to_string())
 }
 
+/// Resolve `<app_root>` from `<app_root>/User/globalStorage/storage.json`.
+fn app_root_for_storage_path(storage_path: &Path) -> Option<PathBuf> {
+    let global_storage = storage_path.parent()?;
+    if global_storage.file_name().and_then(|n| n.to_str()) != Some("globalStorage") {
+        return None;
+    }
+    let user_dir = global_storage.parent()?;
+    if user_dir.file_name().and_then(|n| n.to_str()) != Some("User") {
+        return None;
+    }
+    user_dir.parent().map(Path::to_path_buf)
+}
+
+/// Deterministically derive a stable per-profile lowercase UUID for Electron's `.updaterId`
+/// so each account keeps a consistent updater identifier distinct from both other accounts
+/// and its own `machineid` file.
+pub fn derive_updater_id(profile: &DeviceProfile) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"antigravity-updater-id:");
+    hasher.update(profile.dev_device_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(profile.mac_machine_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
+fn sync_app_root_machine_files(storage_path: &Path, profile: &DeviceProfile) {
+    let Some(app_root) = app_root_for_storage_path(storage_path) else {
+        return;
+    };
+
+    let machineid_path = app_root.join("machineid");
+    if machineid_path.is_file() {
+        if let Err(e) = fs::write(&machineid_path, &profile.dev_device_id) {
+            logger::log_warn(&format!(
+                "Failed to sync app-root machineid ({:?}): {}",
+                machineid_path, e
+            ));
+        }
+    }
+
+    let updater_id_path = app_root.join(".updaterId");
+    if updater_id_path.is_file() {
+        let updater_id = derive_updater_id(profile);
+        if let Err(e) = fs::write(&updater_id_path, &updater_id) {
+            logger::log_warn(&format!(
+                "Failed to sync app-root .updaterId ({:?}): {}",
+                updater_id_path, e
+            ));
+        }
+    }
+}
+
 fn sync_state_service_machine_id_value(
     storage_path: &Path,
     service_id: &str,
@@ -370,6 +430,7 @@ fn sync_state_service_machine_id_value(
     }
 
     let conn = Connection::open(&db_path).map_err(|e| format!("db_open_failed: {}", e))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
     conn.execute(
         "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT);",
         [],
@@ -380,6 +441,11 @@ fn sync_state_service_machine_id_value(
         [service_id],
     )
     .map_err(|e| format!("failed_to_write_to_db: {}", e))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO ItemTable (key, value) VALUES ('telemetry.serviceMachineId', ?1);",
+        [service_id],
+    )
+    .map_err(|e| format!("failed_to_write_telemetry_service_id: {}", e))?;
     logger::log_info("service_machine_id_synced_to_db");
     Ok(())
 }
@@ -455,10 +521,16 @@ pub fn restore_backup(storage_path: &Path, use_oldest: bool) -> Result<PathBuf, 
     Ok(target)
 }
 
-/// Generate a new set of device fingerprints (Cursor/VSCode style)
+/// Generate a new set of VS Code / Antigravity native device fingerprints.
+///
+/// Matches native VS Code / Electron telemetry formats:
+/// - `machine_id`: 64-char lowercase hex (SHA-256 format, no legacy Cursor `auth0|user_` prefix)
+/// - `mac_machine_id`: lowercase UUID v4
+/// - `dev_device_id`: lowercase UUID v4
+/// - `sqm_id`: braced uppercase UUID
 pub fn generate_profile() -> DeviceProfile {
     DeviceProfile {
-        machine_id: format!("auth0|user_{}", random_hex(32)),
+        machine_id: random_hex(64),
         mac_machine_id: new_standard_machine_id(),
         dev_device_id: Uuid::new_v4().to_string(),
         sqm_id: format!("{{{}}}", Uuid::new_v4().to_string().to_uppercase()),
@@ -466,12 +538,11 @@ pub fn generate_profile() -> DeviceProfile {
 }
 
 fn random_hex(length: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(length)
-        .map(char::from)
-        .collect::<String>()
-        .to_lowercase()
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut rng = rand::thread_rng();
+    (0..length)
+        .map(|_| HEX_DIGITS[rng.gen_range(0..16)] as char)
+        .collect()
 }
 
 fn new_standard_machine_id() -> String {
@@ -738,7 +809,14 @@ pub fn sync_classic_app_storage_onboarding(
     email: &str,
     is_gcp_tos: bool,
 ) {
-    let candidate_paths = get_app_storage_candidate_paths(target_ide);
+    sync_onboarding_files(
+        get_app_storage_candidate_paths(target_ide),
+        email,
+        is_gcp_tos,
+    );
+}
+
+fn sync_onboarding_files(candidate_paths: Vec<PathBuf>, email: &str, is_gcp_tos: bool) {
     let tos_str = if is_gcp_tos { "true" } else { "false" };
 
     for path in candidate_paths {
@@ -746,11 +824,27 @@ pub fn sync_classic_app_storage_onboarding(
             continue;
         }
 
-        let mut data: serde_json::Map<String, serde_json::Value> =
-            match std::fs::read_to_string(&path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-                Err(_) => continue,
-            };
+        let mut data: serde_json::Map<String, serde_json::Value> = match std::fs::read_to_string(
+            &path,
+        ) {
+            // A partially written or unfamiliar host file must never be replaced
+            // with just our onboarding fields (#4283).
+            Ok(content) => match serde_json::from_str(&content) {
+                Ok(data) => data,
+                Err(_) => {
+                    crate::modules::logger::log_warn(
+                            "[Desktop] Skipped onboarding sync: expected a JSON object; existing file preserved.",
+                        );
+                    continue;
+                }
+            },
+            Err(_) => {
+                crate::modules::logger::log_warn(
+                    "[Desktop] Could not read onboarding state; skipping file.",
+                );
+                continue;
+            }
+        };
 
         data.insert(
             "agy.onboarding.lastLoginUsername".to_string(),
@@ -774,11 +868,15 @@ pub fn sync_classic_app_storage_onboarding(
         );
 
         if let Ok(new_content) = serde_json::to_string_pretty(&data) {
-            let _ = std::fs::write(&path, new_content);
-            crate::modules::logger::log_info(&format!(
-                "[Desktop] Synchronized onboarding state in {:?} for {}",
-                path, email
-            ));
+            match std::fs::write(&path, new_content) {
+                Ok(()) => {
+                    crate::modules::logger::log_info("[Desktop] Synchronized onboarding state.")
+                }
+                Err(err) => crate::modules::logger::log_warn(&format!(
+                    "[Desktop] Failed to write onboarding state: {:?}",
+                    err.kind()
+                )),
+            }
         }
     }
 }

@@ -16,8 +16,15 @@ pub async fn ip_filter_middleware(
     ip_filter_with_security(&state.security, request, next).await
 }
 
-fn is_ip_filter_bypassed(method: &axum::http::Method, path: &str) -> bool {
-    method == axum::http::Method::OPTIONS || matches!(path, "/health" | "/healthz" | "/api/health")
+fn is_ip_filter_bypassed(
+    method: &axum::http::Method,
+    path: &str,
+    is_unproxied_loopback: bool,
+) -> bool {
+    // 放行 CORS 预检、显式健康探针，以及本机直连未转发的 /internal/* 内部端点（如本地预热）
+    method == axum::http::Method::OPTIONS
+        || matches!(path, "/health" | "/healthz" | "/api/health")
+        || (path.starts_with("/internal/") && is_unproxied_loopback)
 }
 
 async fn ip_filter_with_security(
@@ -25,8 +32,12 @@ async fn ip_filter_with_security(
     request: Request,
     next: Next,
 ) -> Response {
-    // 放行 CORS 预检与显式健康探针，避免拦截管理端预检与容器探活
-    if is_ip_filter_bypassed(request.method(), request.uri().path()) {
+    // 放行 CORS 预检、显式健康探针与本机直连内部端点，避免白名单拦截管理端预检、容器探活和本地预热
+    if is_ip_filter_bypassed(
+        request.method(),
+        request.uri().path(),
+        is_unproxied_direct_loopback(&request),
+    ) {
         return next.run(request).await;
     }
 
@@ -34,11 +45,21 @@ async fn ip_filter_with_security(
     let client_ip = extract_client_ip(&request);
 
     if let Some(ip) = &client_ip {
-        // 读取安全配置
-        let security_config = security.read().await;
+        // 读取安全配置标志并立即释放读锁，避免长 SSE 流阻塞后续 write().await
+        let (whitelist_enabled, whitelist_priority, blacklist_enabled) = {
+            let security_config = security.read().await;
+            (
+                security_config.security_monitor.whitelist.enabled,
+                security_config
+                    .security_monitor
+                    .whitelist
+                    .whitelist_priority,
+                security_config.security_monitor.blacklist.enabled,
+            )
+        };
 
         // 1. 检查白名单 (如果启用白名单模式,只允许白名单 IP)
-        if security_config.security_monitor.whitelist.enabled {
+        if whitelist_enabled {
             match security_db::is_ip_in_whitelist(ip) {
                 Ok(true) => {
                     // 在白名单中,直接放行
@@ -59,11 +80,7 @@ async fn ip_filter_with_security(
             }
         } else {
             // 白名单优先模式: 如果在白名单中,跳过黑名单检查
-            if security_config
-                .security_monitor
-                .whitelist
-                .whitelist_priority
-            {
+            if whitelist_priority {
                 match security_db::is_ip_in_whitelist(ip) {
                     Ok(true) => {
                         tracing::debug!("[IP Filter] IP {} is in whitelist (priority mode), skipping blacklist check", ip);
@@ -80,7 +97,7 @@ async fn ip_filter_with_security(
         }
 
         // 2. 检查黑名单
-        if security_config.security_monitor.blacklist.enabled {
+        if blacklist_enabled {
             match security_db::get_blacklist_entry_for_ip(ip) {
                 Ok(Some(entry)) => {
                     tracing::warn!("[IP Filter] IP {} is in blacklist, blocking", ip);
@@ -212,22 +229,9 @@ pub fn normalize_ip_str(raw: &str) -> String {
     clean.to_string()
 }
 
-/// 仅根据 TCP 对端地址判断是否为本机回环。
-///
-/// 不读取 `X-Forwarded-For` / `X-Real-IP`。这两项由客户端或反代填写，
-/// 不能用来决定 `/internal/` 是否免鉴权，否则伪造 `127.0.0.1` 即可绕过。
-/// 对端地址由 `server.rs` 的 accept 循环写入 `ConnectInfo`。
-pub fn is_direct_loopback(request: &Request) -> bool {
-    request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| ip_is_loopback(info.0.ip()))
-        .unwrap_or(false)
-}
-
 /// Returns true only when the TCP peer is loopback AND no reverse-proxy forwarding
 /// headers are attached (prevents same-host tunnels like cloudflared/nginx from
-/// inheriting direct-loopback local-file privileges).
+/// inheriting loopback-only `/internal/*` privileges).
 pub fn is_unproxied_direct_loopback_parts(
     peer: Option<std::net::SocketAddr>,
     headers: &axum::http::HeaderMap,
@@ -251,7 +255,7 @@ pub fn is_unproxied_direct_loopback_parts(
 
 /// Returns true only when the TCP peer is loopback AND no reverse-proxy forwarding
 /// headers are attached (prevents same-host tunnels like cloudflared/nginx from
-/// inheriting direct-loopback local-file privileges).
+/// inheriting loopback-only `/internal/*` privileges).
 pub fn is_unproxied_direct_loopback(request: &Request) -> bool {
     let peer = request
         .extensions()
@@ -384,24 +388,6 @@ mod tests {
                 ip, 12345,
             )));
         request
-    }
-
-    #[test]
-    fn direct_loopback_uses_connect_info_only() {
-        let v4_loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let v6_loopback: std::net::IpAddr = "::1".parse().unwrap();
-        let mapped_loopback: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        let lan: std::net::IpAddr = "192.168.1.10".parse().unwrap();
-
-        assert!(is_direct_loopback(&request_from(v4_loopback, None)));
-        assert!(is_direct_loopback(&request_from(v6_loopback, None)));
-        assert!(is_direct_loopback(&request_from(mapped_loopback, None)));
-        assert!(!is_direct_loopback(&request_from(lan, None)));
-        // 伪造转发头不能把公网连接伪装成本机
-        assert!(!is_direct_loopback(&request_from(lan, Some("127.0.0.1"))));
-
-        let missing = Request::builder().body(axum::body::Body::empty()).unwrap();
-        assert!(!is_direct_loopback(&missing));
     }
 
     #[test]

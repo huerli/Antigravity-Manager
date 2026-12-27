@@ -17,6 +17,14 @@ pub use patch::*;
 
 /// 列出所有账号
 #[tauri::command]
+pub async fn list_unreadable_accounts() -> Result<Vec<modules::account::UnreadableAccount>, String>
+{
+    tokio::task::spawn_blocking(modules::account::list_unreadable_accounts)
+        .await
+        .map_err(|e| format!("Account status task failed: {}", e))?
+}
+
+#[tauri::command]
 pub async fn list_accounts(
     proxy_state: tauri::State<'_, crate::commands::proxy::ProxyServiceState>,
 ) -> Result<Vec<Account>, String> {
@@ -208,12 +216,27 @@ pub async fn get_current_account() -> Result<Option<Account>, String> {
     }
 }
 
-/// 获取经典款、Antigravity IDE、Antigravity CLI 三大客户端独立生效的当前账号状态
+#[derive(serde::Serialize)]
+pub struct ClientStatusResponse {
+    #[serde(flatten)]
+    status: crate::models::ActiveClientsStatus,
+    classic_version: Option<String>,
+}
+
 #[tauri::command]
-pub async fn get_active_clients_status() -> Result<crate::models::ActiveClientsStatus, String> {
-    tokio::task::spawn_blocking(modules::account::detect_active_clients_status)
-        .await
-        .unwrap_or_else(|_| Err("Task panicked".to_string()))
+pub async fn get_active_clients_status() -> Result<ClientStatusResponse, String> {
+    tokio::task::spawn_blocking(|| {
+        let status = modules::account::detect_active_clients_status()?;
+        let classic_version = modules::version::get_antigravity_version(Some("classic"))
+            .ok()
+            .map(|v| v.short_version);
+        Ok(ClientStatusResponse {
+            status,
+            classic_version,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| Err("Task panicked".to_string()))
 }
 
 /// 导出账号（包含 refresh_token）
@@ -307,7 +330,27 @@ pub async fn refresh_all_quotas_internal(
     proxy_state: &crate::commands::proxy::ProxyServiceState,
     app_handle: Option<tauri::AppHandle>,
 ) -> Result<RefreshStats, String> {
-    let stats = modules::account::refresh_all_quotas_logic().await?;
+    refresh_all_quotas_with_options(proxy_state, app_handle, true).await
+}
+
+/// 后台自动/启动/调度刷新全部配额（跳过已因 invalid_grant 等停用的账号）
+pub async fn refresh_all_quotas_background_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+) -> Result<RefreshStats, String> {
+    refresh_all_quotas_with_options(proxy_state, app_handle, false).await
+}
+
+async fn refresh_all_quotas_with_options(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    include_disabled: bool,
+) -> Result<RefreshStats, String> {
+    let stats = if include_disabled {
+        modules::account::refresh_all_quotas_logic().await?
+    } else {
+        modules::account::refresh_all_quotas_background_logic().await?
+    };
 
     // 记录刷新完成时间戳，供后台自动刷新调度器对齐周期 (Fixes #3958)
     modules::auto_refresh::record_refresh_timestamp(chrono::Utc::now().timestamp());
@@ -324,12 +367,151 @@ pub async fn refresh_all_quotas_internal(
         crate::modules::tray::update_tray_menus(handle);
     }
 
-    // 经典款配额耗尽自动热切换检查与执行
-    let _ = crate::modules::auto_switch::check_and_auto_switch_classic(
-        proxy_state,
-        app_handle.as_ref(),
-    )
-    .await;
+    // 多端配额耗尽自动热切换检查与执行
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!("[AutoSwitch] Post-refresh check failed: {}", e));
+    }
+
+    // 后端蹬额度模式自动恢复检查（确保轻量模式关窗后仍能及时恢复优先级）
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
+
+    Ok(stats)
+}
+
+/// 仅刷新当前/活跃账号配额（桌面端当前激活账号 + 近期活跃代理账号，Ref #4206）
+pub async fn refresh_active_quotas_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    active_window_secs: i64,
+) -> Result<RefreshStats, String> {
+    let now = chrono::Utc::now().timestamp();
+    let mut active_client_ids = std::collections::HashSet::new();
+    if let Some(id) = modules::account::get_current_account_id().ok().flatten() {
+        active_client_ids.insert(id);
+    }
+    if let Ok(status) = modules::account::detect_active_clients_status() {
+        for id in [
+            status.classic_account_id,
+            status.ide_account_id,
+            status.acp_account_id,
+            status.agy_account_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            active_client_ids.insert(id);
+        }
+    }
+    let accounts = modules::account::list_accounts()?;
+
+    let mut active_accounts = Vec::new();
+    for acc in accounts {
+        let is_current = active_client_ids.contains(&acc.id);
+        let is_recently_used = !acc.disabled
+            && !acc.proxy_disabled
+            && !acc.banned
+            && acc.last_used > 0
+            && now.saturating_sub(acc.last_used) <= active_window_secs.max(60);
+        if is_current || is_recently_used {
+            active_accounts.push(acc);
+        }
+    }
+
+    let total = active_accounts.len();
+    if total == 0 {
+        return Ok(RefreshStats {
+            total: 0,
+            success: 0,
+            failed: 0,
+            details: Vec::new(),
+        });
+    }
+
+    let mut success = 0usize;
+    let mut failed = 0usize;
+    let mut details = Vec::new();
+
+    for mut acc in active_accounts {
+        match modules::account::fetch_quota_with_retry_ext(&mut acc, false).await {
+            Ok(quota) => {
+                if let Err(e) =
+                    modules::account::update_account_quota_internal(&acc.id, quota, true)
+                {
+                    failed += 1;
+                    details.push(format!("{}: save failed ({})", acc.email, e));
+                } else {
+                    success += 1;
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                details.push(format!("{}: {}", acc.email, e));
+            }
+        }
+    }
+
+    for tm in proxy_state.active_token_managers().await {
+        let _ = tm.reload_all_accounts().await;
+    }
+
+    if let Some(handle) = app_handle.as_ref() {
+        use tauri::Emitter;
+        let _ = handle.emit("accounts://refreshed", ());
+        crate::modules::tray::update_tray_menus(handle);
+    }
+
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!("[AutoSwitch] Active-refresh check failed: {}", e));
+    }
+
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
+
+    Ok(RefreshStats {
+        total,
+        success,
+        failed,
+        details,
+    })
+}
+
+/// 仅定向刷新指定账号集合的配额（用于倒计时归零后的单账号补刷，不重置全量/活跃定时锚点）
+pub async fn refresh_accounts_quotas_targeted_internal(
+    proxy_state: &crate::commands::proxy::ProxyServiceState,
+    app_handle: Option<tauri::AppHandle>,
+    account_ids: &[String],
+) -> Result<RefreshStats, String> {
+    let stats = modules::account::refresh_accounts_quotas_by_ids(account_ids).await?;
+
+    for tm in proxy_state.active_token_managers().await {
+        let _ = tm.reload_all_accounts().await;
+    }
+
+    if let Some(handle) = app_handle.as_ref() {
+        use tauri::Emitter;
+        let _ = handle.emit("accounts://refreshed", ());
+        crate::modules::tray::update_tray_menus(handle);
+    }
+
+    if let Err(e) =
+        crate::modules::auto_switch::check_and_auto_switch_all(proxy_state, app_handle.as_ref())
+            .await
+    {
+        modules::logger::log_error(&format!(
+            "[AutoSwitch] Targeted-refresh check failed: {}",
+            e
+        ));
+    }
+
+    let _ =
+        crate::modules::pedal_mode::check_and_auto_recover(proxy_state, app_handle.as_ref()).await;
 
     Ok(stats)
 }
@@ -480,6 +662,9 @@ pub async fn save_config(
         Some(config.proxy.experimental.enable_global_compaction_strip),
     );
     crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
+    crate::proxy::config::set_auto_ban_probe_on_quota(
+        config.proxy.experimental.auto_ban_probe_on_quota,
+    );
 
     // 同步监控开关与健康检查日志捕获开关
     let monitor_lock = proxy_state.monitor.read().await;
@@ -538,6 +723,9 @@ pub async fn save_config(
             Some(config.proxy.experimental.enable_global_compaction_strip),
         );
         crate::proxy::config::set_request_type_mode(&config.proxy.experimental.request_type_mode);
+        crate::proxy::config::set_auto_ban_probe_on_quota(
+            config.proxy.experimental.auto_ban_probe_on_quota,
+        );
         // 更新代理池配置
         instance
             .axum_server
@@ -913,6 +1101,28 @@ pub async fn get_internal_error_log_path() -> Result<String, String> {
     Ok(modules::account::format_data_dir_path(&path))
 }
 
+#[tauri::command]
+pub async fn get_debug_file_usage() -> Result<crate::proxy::debug_logger::DebugFileUsage, String> {
+    tokio::task::spawn_blocking(|| {
+        let cfg = modules::load_app_config()?.proxy.debug_logging;
+        crate::proxy::debug_logger::debug_file_usage(&cfg)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_debug_files(
+    expected_dir: String,
+) -> Result<crate::proxy::debug_logger::DebugCleanupResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let cfg = modules::load_app_config()?.proxy.debug_logging;
+        crate::proxy::debug_logger::clear_debug_files(&cfg, &expected_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// 内部失败日志当前占用字节数（error.log*）
 #[tauri::command]
 pub async fn get_internal_error_log_disk_size() -> Result<u64, String> {
@@ -1046,20 +1256,69 @@ pub async fn show_main_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 设置窗口主题（用于同步 Windows 标题栏按钮颜色）
+/// 将配置中的主题偏好映射为 Tauri 原生主题。
+///
+/// 契约：只有显式 `"dark"` / `"light"` 才可覆盖系统外观；`"system"` 及其他回退值必须映射为
+/// `None`，以确保 macOS 恢复 `[NSApplication sharedApplication].appearance = nil`、Windows
+/// 恢复 `preferred_theme = None`，允许系统深浅色变更持续同步到窗口与 WebView（Fixes #4427）。
+#[cfg(not(target_os = "android"))]
+fn parse_tauri_theme(theme: &str) -> Option<tauri::Theme> {
+    match theme.trim().to_ascii_lowercase().as_str() {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None, // system default
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn await_main_thread_theme_sync(
+    rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Native theme update task dropped before completion".to_string()),
+        Err(_) => Err("Timed out waiting for native theme update on main thread".to_string()),
+    }
+}
+
+/// 在主线程同步应用原生应用与既有窗口的主题偏好，确保返回时 macOS `NSApp.appearance`
+/// 以及所有窗口的 `current_theme` / Windows `preferred_theme` 均已更新。
+#[cfg(not(target_os = "android"))]
+async fn sync_native_theme_on_main_thread(
+    app: &tauri::AppHandle,
+    theme: &str,
+) -> Result<(), String> {
+    let tauri_theme = parse_tauri_theme(theme);
+    let app_handle = app.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+
+    app.run_on_main_thread(move || {
+        app_handle.set_theme(tauri_theme);
+        let mut first_err: Option<String> = None;
+        for window in app_handle.webview_windows().values() {
+            if let Err(err) = window.set_theme(tauri_theme) {
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+            }
+        }
+        let _ = tx.send(match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        });
+    })
+    .map_err(|e| e.to_string())?;
+
+    await_main_thread_theme_sync(rx, std::time::Duration::from_secs(2)).await
+}
+
+/// 设置窗口/应用主题偏好（"dark" | "light" | "system"）
 #[tauri::command]
 pub async fn set_window_theme(window: tauri::Window, theme: String) -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
-        use tauri::Theme;
-
-        let tauri_theme = match theme.as_str() {
-            "dark" => Some(Theme::Dark),
-            "light" => Some(Theme::Light),
-            _ => None, // system default
-        };
-
-        window.set_theme(tauri_theme).map_err(|e| e.to_string())
+        sync_native_theme_on_main_thread(window.app_handle(), &theme).await
     }
     #[cfg(target_os = "android")]
     {
@@ -1322,6 +1581,7 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
         normalized.as_deref().unwrap_or("无")
     ));
 
+    let _account_write = modules::account::lock_account_file_updates()?;
     // 1. 读取账号文件
     let data_dir = modules::account::get_data_dir()?;
     let account_path = data_dir
@@ -1351,7 +1611,8 @@ pub async fn update_account_label(account_id: String, label: String) -> Result<(
     // 3. 保存到磁盘
     let json_str = serde_json::to_string_pretty(&account_json)
         .map_err(|e| format!("序列化账号数据失败: {}", e))?;
-    std::fs::write(&account_path, json_str).map_err(|e| format!("写入账号文件失败: {}", e))?;
+    crate::utils::fs::write_atomic(&account_path, json_str.as_bytes())
+        .map_err(|e| format!("写入账号文件失败: {}", e))?;
 
     modules::logger::log_info(&format!(
         "账号标签已更新: {} ({})",

@@ -122,6 +122,27 @@ impl UpstreamClassification {
             || lower.contains("no quota accounts")
     }
 
+    /// Only an explicit upstream account challenge may persist a validation lock.
+    pub(crate) fn is_structured_validation_challenge(status: u16, body: &str) -> bool {
+        if status != 403 {
+            return false;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        value
+            .pointer("/error/details")
+            .and_then(|details| details.as_array())
+            .is_some_and(|details| {
+                details.iter().any(|detail| {
+                    detail.get("@type").and_then(|kind| kind.as_str())
+                        == Some("type.googleapis.com/google.rpc.ErrorInfo")
+                        && detail.get("reason").and_then(|reason| reason.as_str())
+                            == Some("VALIDATION_REQUIRED")
+                })
+            })
+    }
+
     /// 该分类是否应该触发 TokenManager 的账号冷却锁定
     pub fn should_lock_account(&self) -> bool {
         matches!(self, UpstreamClassification::RateLimited { .. })

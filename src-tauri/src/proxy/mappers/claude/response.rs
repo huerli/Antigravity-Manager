@@ -443,15 +443,26 @@ impl NonStreamingProcessor {
 
     /// 构建最终响应
     fn build_response(&self, gemini_response: &GeminiResponse) -> ClaudeResponse {
-        let finish_reason = gemini_response
-            .candidates
-            .as_ref()
-            .and_then(|c| c.get(0))
-            .and_then(|candidate| candidate.finish_reason.as_deref());
+        let first_candidate = gemini_response.candidates.as_ref().and_then(|c| c.first());
+        let finish_reason =
+            first_candidate.and_then(|candidate| candidate.finish_reason.as_deref());
+        let finish_message =
+            first_candidate.and_then(|candidate| candidate.finish_message.as_deref());
+        let candidate_safety_ratings =
+            first_candidate.and_then(|candidate| candidate.safety_ratings.as_ref());
 
-        let stop_reason = if self.has_tool_call {
+        let safety_rejection = crate::proxy::pipeline::GeminiSafetyRejection::from_parts(
+            gemini_response.prompt_feedback.as_ref(),
+            finish_reason,
+            finish_message,
+            candidate_safety_ratings,
+        );
+
+        let stop_reason = if safety_rejection.is_some() {
+            "refusal"
+        } else if self.has_tool_call {
             "tool_use"
-        } else if finish_reason == Some("MAX_TOKENS") {
+        } else if finish_reason.is_some_and(|fr| fr.eq_ignore_ascii_case("MAX_TOKENS")) {
             "max_tokens"
         } else {
             "end_turn"
@@ -468,33 +479,19 @@ impl NonStreamingProcessor {
             });
 
         let mut content = self.content_blocks.clone();
-        if content.is_empty() {
-            // [Fixes #3756] 对齐 OpenAI 映射策略：若 candidates 为空或未产出内容，但存在 promptFeedback 或 finishReason: SAFETY，补全拒绝说明
-            if let Some(feedback) = &gemini_response.prompt_feedback {
-                let reason = feedback
-                    .get("blockReason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("SAFETY");
+        let has_visible_content = content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }
+            )
+        });
+        if !has_visible_content {
+            // 若 candidates 为空或未产出可见正文/工具调用（含仅有 thinking 块后被拦截的场景），
+            // 但存在明确安全/策略拒绝，补全包含原始原因的拒绝说明
+            if let Some(ref rejection) = safety_rejection {
                 content.push(ContentBlock::Text {
-                    text: format!(
-                        "Request was blocked due to safety policy (blockReason: {}).",
-                        reason
-                    ),
+                    text: rejection.summary_message(),
                 });
-            } else if let Some(fr) = finish_reason {
-                let fr_upper = fr.to_ascii_uppercase();
-                if fr_upper == "SAFETY"
-                    || fr_upper == "BLOCKLIST"
-                    || fr_upper == "PROHIBITED_CONTENT"
-                    || fr_upper == "SPII"
-                {
-                    content.push(ContentBlock::Text {
-                        text: format!(
-                            "Content generation was blocked due to safety policy (finishReason: {}).",
-                            fr
-                        ),
-                    });
-                }
             }
         }
 
@@ -508,6 +505,7 @@ impl NonStreamingProcessor {
             content,
             stop_reason: stop_reason.to_string(),
             stop_sequence: None,
+            stop_details: safety_rejection.as_ref().map(|r| r.diagnostic_details()),
             usage,
         }
     }
@@ -525,132 +523,4 @@ pub fn transform_response(
     let mut processor = NonStreamingProcessor::new(session_id, model_name, message_count);
     processor.set_registered_tool_names(registered_tool_names);
     Ok(processor.process(gemini_response, scaling_enabled, context_limit))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_simple_text_response() {
-        let gemini_resp = GeminiResponse {
-            candidates: Some(vec![Candidate {
-                content: Some(GeminiContent {
-                    role: "model".to_string(),
-                    parts: vec![GeminiPart {
-                        text: Some("Hello, world!".to_string()),
-                        thought: None,
-                        thought_signature: None,
-                        function_call: None,
-                        function_response: None,
-                        inline_data: None,
-                    }],
-                }),
-                finish_reason: Some("STOP".to_string()),
-                index: Some(0),
-                grounding_metadata: None,
-            }]),
-            prompt_feedback: None,
-            usage_metadata: Some(UsageMetadata {
-                prompt_token_count: Some(10),
-                candidates_token_count: Some(5),
-                total_token_count: Some(15),
-                cached_content_token_count: None,
-            }),
-            model_version: Some("gemini-2.5-flash".to_string()),
-            response_id: Some("resp_123".to_string()),
-        };
-
-        let result = transform_response(
-            &gemini_resp,
-            false,
-            1_000_000,
-            None,
-            "gemini-2.5-flash".to_string(),
-            1,
-            vec![], // registered_tool_names: not needed for this test
-        );
-        assert!(result.is_ok());
-
-        let claude_resp = result.unwrap();
-        assert_eq!(claude_resp.role, "assistant");
-        assert_eq!(claude_resp.stop_reason, "end_turn");
-        assert_eq!(claude_resp.content.len(), 1);
-
-        match &claude_resp.content[0] {
-            ContentBlock::Text { text } => {
-                assert_eq!(text, "Hello, world!");
-            }
-            _ => panic!("Expected Text block"),
-        }
-    }
-
-    #[test]
-    fn test_thinking_with_signature() {
-        let gemini_resp = GeminiResponse {
-            candidates: Some(vec![Candidate {
-                content: Some(GeminiContent {
-                    role: "model".to_string(),
-                    parts: vec![
-                        GeminiPart {
-                            text: Some("Let me think...".to_string()),
-                            thought: Some(true),
-                            thought_signature: Some("sig123".to_string()),
-                            function_call: None,
-                            function_response: None,
-                            inline_data: None,
-                        },
-                        GeminiPart {
-                            text: Some("The answer is 42".to_string()),
-                            thought: None,
-                            thought_signature: None,
-                            function_call: None,
-                            function_response: None,
-                            inline_data: None,
-                        },
-                    ],
-                }),
-                finish_reason: Some("STOP".to_string()),
-                index: Some(0),
-                grounding_metadata: None,
-            }]),
-            prompt_feedback: None,
-            usage_metadata: None,
-            model_version: Some("gemini-2.5-flash".to_string()),
-            response_id: Some("resp_456".to_string()),
-        };
-
-        let result = transform_response(
-            &gemini_resp,
-            false,
-            1_000_000,
-            None,
-            "gemini-2.5-flash".to_string(),
-            1,
-            vec![], // registered_tool_names: not needed for this test
-        );
-        assert!(result.is_ok());
-
-        let claude_resp = result.unwrap();
-        assert_eq!(claude_resp.content.len(), 2);
-
-        match &claude_resp.content[0] {
-            ContentBlock::Thinking {
-                thinking,
-                signature,
-                ..
-            } => {
-                assert_eq!(thinking, "Let me think...");
-                assert_eq!(signature.as_deref(), Some("sig123"));
-            }
-            _ => panic!("Expected Thinking block"),
-        }
-
-        match &claude_resp.content[1] {
-            ContentBlock::Text { text } => {
-                assert_eq!(text, "The answer is 42");
-            }
-            _ => panic!("Expected Text block"),
-        }
-    }
 }

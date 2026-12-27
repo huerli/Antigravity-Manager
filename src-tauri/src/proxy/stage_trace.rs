@@ -496,14 +496,22 @@ fn protocol_label(path: &str) -> &'static str {
     }
 }
 
-fn truncate(mut detail: String) -> String {
-    if detail.chars().count() <= MAX_DETAIL_CHARS {
+/// 头尾保留截断：保留前段上下文（stage/host/elapsed 等）与尾部核心错误原因，
+/// 避免超过 `MAX_DETAIL_CHARS` 时把位于末尾的底层网络错误根因截断丢失。
+fn truncate(detail: String) -> String {
+    let chars: Vec<char> = detail.chars().collect();
+    if chars.len() <= MAX_DETAIL_CHARS {
         return detail;
     }
-    let kept: String = detail.chars().take(MAX_DETAIL_CHARS).collect();
-    detail = kept;
-    detail.push('…');
-    detail
+    let head_len = MAX_DETAIL_CHARS.saturating_mul(3) / 5;
+    let tail_len = MAX_DETAIL_CHARS.saturating_sub(head_len + 1);
+    let mut out = String::with_capacity(detail.len().min(MAX_DETAIL_CHARS * 4));
+    out.extend(chars[..head_len].iter());
+    out.push('…');
+    if tail_len > 0 {
+        out.extend(chars[chars.len() - tail_len..].iter());
+    }
+    out
 }
 
 #[cfg(test)]

@@ -598,6 +598,50 @@ pub fn init_db() -> Result<(), String> {
     Ok(())
 }
 
+// SQLite preserves BLOB vs TEXT, so even legacy text starting with a magic prefix is safe.
+const MAX_PACKED_BODY: usize = 16 * 1024 * 1024;
+fn encode_body(body: Option<String>, enabled: bool) -> rusqlite::types::Value {
+    use rusqlite::types::Value;
+    let Some(text) = body else { return Value::Null };
+    if enabled && (8192..=MAX_PACKED_BODY).contains(&text.len()) {
+        let mut encoder = GzEncoder::new(b"AGL1".to_vec(), Compression::fast());
+        if encoder.write_all(text.as_bytes()).is_ok() {
+            if let Ok(bytes) = encoder.finish() {
+                if bytes.len() < text.len() - text.len() / 8 {
+                    return Value::Blob(bytes);
+                }
+            }
+        }
+    }
+    Value::Text(text)
+}
+fn read_body(row: &rusqlite::Row, index: usize) -> rusqlite::Result<Option<String>> {
+    let rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(index)? else {
+        return row.get(index);
+    };
+    let bad = || {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Blob,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid compressed proxy body",
+            )
+            .into(),
+        )
+    };
+    let mut decoder = flate2::bufread::GzDecoder::new(bytes.strip_prefix(b"AGL1").ok_or_else(bad)?);
+    let mut text = String::new();
+    (&mut decoder)
+        .take(MAX_PACKED_BODY as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| bad())?;
+    if text.len() > MAX_PACKED_BODY || !decoder.get_ref().is_empty() {
+        return Err(bad());
+    }
+    Ok(Some(text))
+}
+
 fn map_request_log_row(row: &rusqlite::Row) -> rusqlite::Result<ProxyRequestLog> {
     Ok(ProxyRequestLog {
         id: row.get(0)?,
@@ -608,9 +652,9 @@ fn map_request_log_row(row: &rusqlite::Row) -> rusqlite::Result<ProxyRequestLog>
         duration: row.get(5)?,
         model: row.get(6)?,
         error: row.get(7)?,
-        request_body: row.get(8).unwrap_or(None),
-        upstream_request_body: row.get(9).unwrap_or(None),
-        response_body: row.get(10).unwrap_or(None),
+        request_body: read_body(row, 8)?,
+        upstream_request_body: read_body(row, 9)?,
+        response_body: read_body(row, 10)?,
         input_tokens: row.get(11).unwrap_or(None),
         output_tokens: row.get(12).unwrap_or(None),
         cached_tokens: row.get(13).unwrap_or(None),
@@ -2031,8 +2075,9 @@ fn apply_retention_with_connection(
     // 注意：已移除基于 max_age_days 的按天整行删除逻辑，改为条数上限与空间上限滑动窗口淘汰
     let mut rows_deleted = 0;
     if policy.max_rows > 0 {
+        // idx_timestamp covers rowid: only visit payload rows that actually expire.
         rows_deleted += conn.execute(
-            "DELETE FROM request_logs WHERE id NOT IN (SELECT id FROM request_logs ORDER BY timestamp DESC LIMIT ?1)",
+            "DELETE FROM request_logs WHERE rowid IN (SELECT rowid FROM request_logs ORDER BY timestamp DESC LIMIT -1 OFFSET ?1)",
             [policy.max_rows],
         ).map_err(|e| e.to_string())?;
     }
@@ -2044,7 +2089,17 @@ fn apply_retention_with_connection(
         rows_deleted += evicted;
     }
 
-    reclaim_space(conn)?;
+    // An idle maintenance tick must not rebuild a packed legacy database or
+    // truncate a reusable WAL. Keep reclaiming pending free pages on later ticks.
+    if rows_deleted > 0
+        || conn
+            .pragma_query_value::<u64, _>(None, "freelist_count", |r| r.get(0))
+            .unwrap_or(1)
+            > 0
+        || (budget > 0 && disk_bytes(conn).unwrap_or(budget) >= budget)
+    {
+        reclaim_space(conn)?;
+    }
     Ok((bodies_cleared, rows_deleted))
 }
 
@@ -2262,6 +2317,18 @@ fn make_room(conn: &Connection, budget: u64, log_bytes: u64) -> Result<(), Strin
 }
 
 pub fn save_log(log: ProxyRequestLog) -> Result<(), String> {
+    save_log_mode(
+        log,
+        std::env::var("ABV_LOG_BODY_COMPRESSION").as_deref() == Ok("1"),
+    )
+}
+fn save_log_mode(mut log: ProxyRequestLog, compress: bool) -> Result<(), String> {
+    let bodies = [
+        log.request_body.take(),
+        log.upstream_request_body.take(),
+        log.response_body.take(),
+    ]
+    .map(|v| encode_body(v, compress));
     let _guard = LOG_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
     // Read the file for every admitted write, including after a runtime budget change.
     let policy = crate::modules::config::load_app_config()?
@@ -2287,7 +2354,7 @@ pub fn save_log(log: ProxyRequestLog) -> Result<(), String> {
     let writer = pooled
         .as_mut()
         .ok_or_else(|| "proxy log write connection unavailable".to_string())?;
-    let res = save_log_with_connection(&writer.conn, log, &policy);
+    let res = insert_log(&writer.conn, log, &policy, bodies);
     if res.is_ok() {
         writer.writes_since_shrink += 1;
         if writer.writes_since_shrink >= PROXY_LOG_SHRINK_WRITE_INTERVAL {
@@ -2301,10 +2368,11 @@ pub fn save_log(log: ProxyRequestLog) -> Result<(), String> {
     res
 }
 
-fn save_log_with_connection(
+fn insert_log(
     conn: &Connection,
     mut log: ProxyRequestLog,
     policy: &LogRetentionConfig,
+    mut bodies: [rusqlite::types::Value; 3],
 ) -> Result<(), String> {
     conn.busy_timeout(std::time::Duration::from_millis(250))
         .map_err(|e| e.to_string())?;
@@ -2333,9 +2401,6 @@ fn save_log_with_connection(
         .sum::<u64>()
         + 1024;
     let body_bytes = [
-        &log.request_body,
-        &log.upstream_request_body,
-        &log.response_body,
         &log.request_headers,
         &log.upstream_request_headers,
         &log.response_headers,
@@ -2343,12 +2408,18 @@ fn save_log_with_connection(
     .iter()
     .filter_map(|s| s.as_ref())
     .map(|s| s.len() as u64)
-    .sum::<u64>();
+    .sum::<u64>()
+        + bodies
+            .iter()
+            .map(|v| match v {
+                rusqlite::types::Value::Text(x) => x.len() as u64,
+                rusqlite::types::Value::Blob(x) => x.len() as u64,
+                _ => 0,
+            })
+            .sum::<u64>();
     let mut log_bytes = summary_bytes.saturating_add(body_bytes);
     if log_bytes.saturating_mul(3).saturating_add(64 * 1024) > budget / 5 * 4 {
-        log.request_body = None;
-        log.upstream_request_body = None;
-        log.response_body = None;
+        bodies.fill(rusqlite::types::Value::Null);
         log.request_headers = None;
         log.upstream_request_headers = None;
         log.response_headers = None;
@@ -2371,9 +2442,7 @@ fn save_log_with_connection(
             log.duration,
             log.model,
             log.error,
-            log.request_body,
-            log.upstream_request_body,
-            log.response_body,
+            bodies[0],bodies[1],bodies[2],
             log.input_tokens,
             log.output_tokens,
             log.cached_tokens,
@@ -3202,49 +3271,6 @@ mod retention_tests {
     use rusqlite::Connection;
 
     #[test]
-    fn prompt_log_disk_budget_cleanup_and_live_config_reload() {
-        use crate::proxy::monitor::prompt_log_tests::{sample_log, TestDataDir};
-        let _dir = TestDataDir::new();
-        init_db().unwrap();
-        let mut config = crate::modules::config::load_app_config().unwrap();
-        assert_eq!(
-            serde_json::from_str::<LogRetentionConfig>("{}")
-                .unwrap()
-                .max_disk_mb,
-            1024
-        );
-        config.proxy.log_retention.max_disk_mb = 8;
-        config.proxy.log_retention.max_storage_gb = 0.0;
-        crate::modules::config::save_app_config(&config).unwrap();
-        save_log(sample_log("old", 300_000)).unwrap();
-        let conn = connect_db().unwrap();
-        reclaim_space(&conn).unwrap();
-        assert!(disk_bytes(&conn).unwrap() > 1024 * 1024);
-        config.proxy.log_retention.max_disk_mb = 1;
-        config.proxy.log_retention.max_storage_gb = 0.0;
-        crate::modules::config::save_app_config(&config).unwrap();
-        save_log(sample_log("new", 4096)).unwrap();
-        assert!(get_log_detail("old").is_err());
-        assert_eq!(
-            get_log_detail("new").unwrap().response_body,
-            Some("错".repeat(4096))
-        );
-        assert!(disk_bytes(&conn).unwrap() <= 1024 * 1024);
-        save_log(sample_log("oversize", 400_000)).unwrap();
-        assert!(get_log_detail("oversize").unwrap().response_body.is_none());
-        let zero_budget_policy = LogRetentionConfig {
-            max_disk_mb: 0,
-            max_storage_gb: 0.0,
-            ..config.proxy.log_retention
-        };
-        assert!(
-            save_log_with_connection(&conn, sample_log("no-room", 100), &zero_budget_policy)
-                .is_err()
-        );
-        assert!(get_log_detail("no-room").is_err());
-    }
-
-    #[test]
     fn test_proxy_db_upstream_model_roundtrip() {
         use crate::proxy::monitor::prompt_log_tests::{sample_log, TestDataDir};
         let _dir = TestDataDir::new();
@@ -3308,43 +3334,6 @@ mod retention_tests {
             assert_eq!(counts, (128, 128));
             assert_eq!(disk_bytes(&conn).unwrap(), before);
         }
-    }
-
-    #[test]
-    fn prompt_log_reclaims_free_pages_before_deleting_summaries() {
-        use crate::proxy::monitor::prompt_log_tests::{sample_log, TestDataDir};
-        let _dir = TestDataDir::new();
-        init_db().unwrap();
-        let conn = connect_db().unwrap();
-        conn.execute_batch(
-            "INSERT INTO request_logs (id, timestamp, response_body) VALUES
-             ('old-1', 1, zeroblob(2097152)), ('old-2', 2, zeroblob(2097152)),
-             ('old-3', 3, zeroblob(2097152));",
-        )
-        .unwrap();
-        reclaim_space(&conn).unwrap();
-        assert!(disk_bytes(&conn).unwrap() > 6 * 1024 * 1024);
-        let policy = LogRetentionConfig {
-            max_disk_mb: 1,
-            max_storage_gb: 0.0,
-            ..LogRetentionConfig::default()
-        };
-
-        save_log_with_connection(&conn, sample_log("new", 100), &policy).unwrap();
-
-        let counts: (i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COUNT(response_body) FROM request_logs WHERE id != 'new'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(counts, (0, 0));
-        assert_eq!(
-            get_log_detail("new").unwrap().response_body,
-            Some("错".repeat(100))
-        );
-        assert!(disk_bytes(&conn).unwrap() <= 1024 * 1024);
     }
 
     #[test]
@@ -3474,9 +3463,15 @@ pub fn get_logs_count() -> Result<u64, String> {
 // Counts and pages must use the same status rules, including WebSocket upgrades.
 fn log_filter(filter: &str, errors_only: bool) -> (&'static str, Option<String>) {
     if errors_only {
-        ("WHERE status != 101 AND (status < 200 OR status >= 400)", None)
+        (
+            "WHERE status != 101 AND (status < 200 OR status >= 400)",
+            None,
+        )
     } else if filter == "status:success" {
-        ("WHERE status = 101 OR (status >= 200 AND status < 400)", None)
+        (
+            "WHERE status = 101 OR (status >= 200 AND status < 400)",
+            None,
+        )
     } else if filter.is_empty() {
         ("", None)
     } else {

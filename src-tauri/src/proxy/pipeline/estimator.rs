@@ -182,6 +182,7 @@ impl PipelineTokenEstimator {
                                                 Some("tool_use")
                                                     | Some("tool_result")
                                                     | Some("thinking")
+                                                    | Some("image")
                                                     | Some("document")
                                             )
                                         })
