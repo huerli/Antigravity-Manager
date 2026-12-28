@@ -61,7 +61,7 @@ function Comparison({
     preview,
     full,
 }: {
-    left?: DeviceProfile | null;
+    left?: Partial<DeviceProfile> | null;
     right?: DeviceProfile | null;
     preview: boolean;
     full: boolean;
@@ -149,7 +149,13 @@ function Comparison({
     );
 }
 
-function ProfileStatus({ local, bound }: { local?: DeviceProfile | null; bound?: DeviceProfile | null }) {
+function ProfileStatus({
+    local,
+    bound,
+}: {
+    local?: Partial<DeviceProfile> | null;
+    bound?: DeviceProfile | null;
+}) {
     const { t } = useTranslation('translation', { keyPrefix: prefix });
     if (!bound || !local)
         return (
@@ -158,7 +164,7 @@ function ProfileStatus({ local, bound }: { local?: DeviceProfile | null; bound?:
                 {t(bound ? 'noLocal' : 'unbound')}
             </span>
         );
-    const n = keys.filter((k) => local[k] !== bound[k]).length;
+    const n = keys.filter((k) => local[k] && local[k] !== bound[k]).length;
     return n ? (
         <span className="ag-fp-badge different">
             <EqualNot size={13} />
@@ -184,6 +190,7 @@ export default function DeviceFingerprintDialog({
     const id = account.id;
     const [data, setData] = useState<DeviceProfilesResponse>();
     const [readError, setReadError] = useState(false);
+    const [refreshing, setRefreshing] = useState(false);
     const [changed, setChanged] = useState(false);
     const [revision, setRevision] = useState(0);
     const [tab, setTab] = useState<Tab>('current');
@@ -200,14 +207,34 @@ export default function DeviceFingerprintDialog({
     const bound =
         data?.bound_profile === undefined ? history.find((h) => h.is_current)?.profile : data.bound_profile;
 
+    const local = data?.current_storage;
+    const missing = keys.filter((key) => !local?.[key]);
+    const available = keys.length - missing.length;
+    // Older servers may omit storage_status. Count identifiers only on the local side.
+    const issue = available ? (missing.length ? 'partial' : undefined) : data?.storage_status;
+    const storageHint =
+        issue && issue !== 'complete'
+            ? t('storage.' + issue + 'Hint', {
+                  fields: missing.map((key) => fields[key]).join(t('storage.separator')),
+                  n: available,
+              })
+            : undefined;
+
     useEffect(() => {
         let stale = false;
         getDeviceProfiles(id)
             .then((result) => {
-                if (!stale) setData(result);
+                if (stale) return;
+                setData(result);
+                setChanged(false);
+                setRefreshing(false);
             })
             .catch(() => {
-                if (!stale) setReadError(true);
+                if (stale) return;
+                focus.current = 'retry';
+                setData(undefined);
+                setRefreshing(false);
+                setReadError(true);
             });
         return () => {
             stale = true;
@@ -225,11 +252,13 @@ export default function DeviceFingerprintDialog({
         }
     });
 
-    function reload() {
-        setData(undefined);
+    function reload(keepVisible = false) {
+        if (keepVisible) setRefreshing(true);
+        else setData(undefined);
+        setFailure(undefined);
         setReadError(false);
         setRevision((n) => n + 1);
-        focus.current = tab;
+        focus.current = keepVisible ? 'reload' : tab;
     }
     function navigate(next: Tab, candidate?: Preview) {
         setTab(next);
@@ -297,7 +326,7 @@ export default function DeviceFingerprintDialog({
         if (v.label === 'generate' || v.label === 'generated') return t('manual');
         return v.label || t('saved');
     }
-    const disabled = !!busy;
+    const disabled = !!busy || refreshing;
     const spinner = <LoaderCircle className="ag-spin" size={15} />;
     const expand = (
         <button data-fp="expand" className="ag-link" aria-pressed={full} onClick={() => setFull(!full)}>
@@ -414,15 +443,49 @@ export default function DeviceFingerprintDialog({
                     </button>
                 ))}
             </div>
-            {tab === 'current' && <ProfileStatus local={data?.current_storage} bound={bound} />}
+            {tab === 'current' && (
+                <div className="ag-fp-storage">
+                    <div role="status">
+                        {refreshing ? (
+                            <span className="ag-fp-badge">{t('storage.reading')}</span>
+                        ) : storageHint ? (
+                            <span className={'ag-fp-badge ' + issue}>
+                                <CircleDashed size={13} />
+                                {t('storage.' + issue, { n: available, total: keys.length })}
+                            </span>
+                        ) : (
+                            <ProfileStatus local={local} bound={bound} />
+                        )}
+                    </div>
+                    <button
+                        className="ag-fp-reload"
+                        data-fp="reload"
+                        disabled={disabled}
+                        title={t('storage.reload')}
+                        aria-label={t('storage.reload')}
+                        onClick={() => reload(true)}
+                    >
+                        <RefreshCw size={14} className={refreshing ? 'ag-spin' : undefined} />
+                    </button>
+                </div>
+            )}
         </div>
     );
     const isNew = preview?.kind === 'new';
+    const note = preview
+        ? isNew
+            ? 'confirmNew'
+            : 'confirmRestore'
+        : !bound
+          ? 'unboundHint'
+          : !local
+            ? 'noLocalHint'
+            : 'hint';
     return (
         <Dialog
             title={t('title')}
             className="ag-fp"
-            busy={disabled}
+            busy={!!busy}
             close={dismiss}
             heading={
                 <div className="ag-fp-head">
@@ -454,7 +517,7 @@ export default function DeviceFingerprintDialog({
                     <div className="ag-fp-empty" role="alert">
                         <CircleAlert size={23} />
                         <b>{t(changed ? 'refreshError' : 'readError')}</b>
-                        <button data-fp="retry" onClick={reload}>
+                        <button data-fp="retry" disabled={disabled} onClick={() => reload()}>
                             <RefreshCw size={14} />
                             {common('common.retry')}
                         </button>
@@ -490,32 +553,30 @@ export default function DeviceFingerprintDialog({
                             </div>
                         ) : (
                             <>
+                                {!preview && storageHint && (
+                                    <p className="ag-fp-storage-hint" role="status">
+                                        <Info size={14} />
+                                        {storageHint}
+                                    </p>
+                                )}
                                 <Comparison
-                                    left={preview ? bound : data.current_storage}
+                                    left={preview ? bound : local}
                                     right={preview ? preview.profile : bound}
                                     preview={!!preview}
                                     full={full}
                                 />
                                 <div className="ag-fp-note">
-                                    <p>
-                                        <Info size={14} />
-                                        {t(
-                                            preview
-                                                ? isNew
-                                                    ? 'confirmNew'
-                                                    : 'confirmRestore'
-                                                : !bound
-                                                  ? 'unboundHint'
-                                                  : !data.current_storage
-                                                    ? 'noLocalHint'
-                                                    : 'hint',
-                                        )}
-                                    </p>
+                                    {(preview || !storageHint) && (
+                                        <p>
+                                            <Info size={14} />
+                                            {t(note)}
+                                        </p>
+                                    )}
+                                    {!preview && !data.baseline && (
+                                        <span className="ag-fp-missing">{t('noBaseline')}</span>
+                                    )}
                                     {!preview && expand}
                                 </div>
-                                {!preview && !data.baseline && (
-                                    <span className="ag-fp-missing">{t('noBaseline')}</span>
-                                )}
                             </>
                         )}
                     </>

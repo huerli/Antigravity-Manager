@@ -535,7 +535,9 @@ pub async fn refresh_all_quotas(
 pub async fn get_device_profiles(
     account_id: String,
 ) -> Result<modules::account::DeviceProfiles, String> {
-    modules::get_device_profiles(&account_id)
+    tokio::task::spawn_blocking(move || modules::get_device_profiles(&account_id))
+        .await
+        .map_err(|e| format!("Device profile read task failed: {e}"))?
 }
 
 /// 预览生成一个指纹（不落盘）
@@ -577,7 +579,10 @@ pub async fn delete_device_version(account_id: String, version_id: String) -> Re
 /// 打开设备存储目录
 #[tauri::command]
 pub async fn open_device_folder() -> Result<(), String> {
-    open_directory(modules::device::get_storage_dir()?).await
+    let directory = tokio::task::spawn_blocking(modules::device::current_storage_dir)
+        .await
+        .map_err(|e| format!("Storage lookup task failed: {e}"))??;
+    open_directory(directory).await
 }
 
 async fn open_directory(path: PathBuf) -> Result<(), String> {

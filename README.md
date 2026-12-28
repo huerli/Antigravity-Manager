@@ -6,6 +6,10 @@ The desktop sidebar has five entries. **Dashboard** now includes account managem
 
 To copy one refresh token, open **Details** or **Resolve** and click **Copy RT**. For multiple accounts, select them under **Bulk actions**, then choose **Export selected → Copy JSON**. The arrow beside either copy button lets you choose between one token per line in preview order and a JSON array of email addresses and refresh tokens. Paste credentials only into trusted destinations.
 
+On a new computer, start Classic once. You can import a valid account JSON file in the manager while online without signing in to Classic first. On the dashboard, select **Classic** and click the account card to switch. Importing alone leaves the client unchanged.
+
+To check local storage, open **Device profile** under **Details** or **Resolve**. Importing an account does not transfer the previous computer’s local IDs. Classic on Windows normally reads `%APPDATA%\Antigravity\User\globalStorage\storage.json`. If you use a custom data directory, start the client and click the refresh icon beside the status. Missing fields appear as dashes. Reloading leaves local files and account bindings unchanged.
+
 Each card shows the remaining 5-hour and weekly quotas for Gemini and Claude. A dash means the quota is unknown. Sort by the next Gemini reset (earliest first) or the remaining 5-hour or weekly quota (highest first). Reverse the order by clicking the same option again or using the arrow next to the compact menu. Missing values stay at the end. The tray restores the main window. In lightweight mode, closing it releases the WebView.
 
 Older screenshots and examples below may refer to the API proxy, relay, user token and IP management pages or the Mini window. These controls have been removed from the desktop interface. Existing server settings are preserved.

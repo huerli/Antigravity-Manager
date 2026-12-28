@@ -162,7 +162,8 @@ export async function toggleProxyStatus(accountId: string, enable: boolean, reas
 
 // 设备指纹相关
 export interface DeviceProfilesResponse {
-    current_storage?: DeviceProfile | null;
+    current_storage?: Partial<DeviceProfile> | null;
+    storage_status?: 'complete' | 'partial' | 'empty' | 'missing' | 'unreadable' | 'invalid';
     bound_profile?: DeviceProfile | null;
     history?: DeviceProfileVersion[];
     baseline?: DeviceProfile | null;

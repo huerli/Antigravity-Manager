@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -15,6 +16,7 @@ fn get_data_dir() -> Result<PathBuf, String> {
     account::get_data_dir()
 }
 
+const STORAGE_NOT_FOUND: &str = "storage_json_not_found";
 const CLASSIC_STORAGE_FOLDERS: &[&str] = &["Antigravity", "antigravity"];
 const IDE_STORAGE_FOLDERS: &[&str] = &[
     "Antigravity IDE",
@@ -83,7 +85,7 @@ fn resolve_storage_path_in_base_dirs(
         }
     }
 
-    Err("storage_json_not_found".to_string())
+    Err(STORAGE_NOT_FOUND.to_string())
 }
 
 /// Find storage.json path (prefer custom/portable paths)
@@ -104,6 +106,10 @@ pub fn get_storage_path(target_ide: Option<&str>) -> Result<PathBuf, String> {
         None => (CLASSIC_STORAGE_FOLDERS, IDE_STORAGE_FOLDERS),
     };
 
+    resolve_storage_path_in_base_dirs(&storage_base_dirs()?, primary_folders, fallback_folders)
+}
+
+fn storage_base_dirs() -> Result<Vec<PathBuf>, String> {
     let mut base_dirs: Vec<PathBuf> = Vec::new();
 
     #[cfg(target_os = "macos")]
@@ -125,7 +131,7 @@ pub fn get_storage_path(target_ide: Option<&str>) -> Result<PathBuf, String> {
         base_dirs.push(home.join(".config"));
     }
 
-    resolve_storage_path_in_base_dirs(&base_dirs, primary_folders, fallback_folders)
+    Ok(base_dirs)
 }
 
 /// Get directory of storage.json
@@ -165,35 +171,149 @@ pub fn backup_storage(storage_path: &Path) -> Result<PathBuf, String> {
     Ok(backup_path)
 }
 
-/// Read current device profile from storage.json
-#[allow(dead_code)]
-pub fn read_profile(storage_path: &Path) -> Result<DeviceProfile, String> {
-    let content = fs::read_to_string(storage_path)
-        .map_err(|e| format!("read_failed ({:?}): {}", storage_path, e))?;
-    let json: Value = serde_json::from_str(&content)
-        .map_err(|e| format!("parse_failed ({:?}): {}", storage_path, e))?;
+/// Display-only snapshot. Partial values must never become a bound profile or a baseline.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct StorageProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mac_machine_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dev_device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sqm_id: Option<String>,
+}
 
-    // Supports nested telemetry or flat telemetry.xxx
-    let get_field = |key: &str| -> Option<String> {
-        if let Some(obj) = json.get("telemetry").and_then(|v| v.as_object()) {
-            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
-                return Some(v.to_string());
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageStatus {
+    Complete,
+    Partial,
+    Empty,
+    Missing,
+    Unreadable,
+    Invalid,
+}
+
+/// Resolve a single file for both display and “Open folder”. An empty file may
+/// fall back within its client, but partial, invalid and inaccessible files win.
+fn inspect_storage() -> Result<(PathBuf, io::Result<StorageProfile>), StorageStatus> {
+    let bases = storage_base_dirs();
+    let mut visited = std::collections::HashSet::new();
+    let mut missing_file = None;
+    for (target, folders) in [
+        (None, CLASSIC_STORAGE_FOLDERS),
+        (Some("ide"), IDE_STORAGE_FOLDERS),
+    ] {
+        let (custom, exe) = process::user_data_dir_candidates(target);
+        let portable = exe
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|p| p.join("data").join("user-data"));
+        let defaults = bases
+            .iter()
+            .flatten()
+            .flat_map(|base| folders.iter().map(move |name| base.join(name)));
+        let mut empty = None;
+        for root in custom.chain(portable).chain(defaults) {
+            let path = storage_json_subpath(&root);
+            if !visited.insert(root) {
+                continue;
+            }
+            match read_storage_fields(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if missing_file.is_none() && path.parent().is_some_and(Path::is_dir) {
+                        missing_file = Some((path, Err(e)));
+                    }
+                }
+                Ok(fields) if fields == StorageProfile::default() => {
+                    empty.get_or_insert(path);
+                }
+                result => return Ok((path, result)),
             }
         }
-        if let Some(v) = json
-            .get(format!("telemetry.{key}"))
-            .and_then(|v| v.as_str())
-        {
-            return Some(v.to_string());
+        if let Some(path) = empty {
+            return Ok((path, Ok(StorageProfile::default())));
         }
-        None
-    };
+    }
+    if let Some(candidate) = missing_file {
+        Ok(candidate)
+    } else if bases.is_err() {
+        Err(StorageStatus::Unreadable)
+    } else {
+        Err(StorageStatus::Missing)
+    }
+}
 
+pub fn current_storage_dir() -> Result<PathBuf, String> {
+    let (path, _) = inspect_storage().map_err(|_| STORAGE_NOT_FOUND)?;
+    path.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| STORAGE_NOT_FOUND.to_string())
+}
+
+pub fn current_storage() -> (Option<StorageProfile>, StorageStatus) {
+    use StorageStatus::*;
+    let profile = match inspect_storage() {
+        Ok((_, Ok(profile))) => profile,
+        Ok((_, Err(e))) if e.kind() == ErrorKind::NotFound => return (None, Missing),
+        Ok((_, Err(e))) if e.kind() == ErrorKind::InvalidData => return (None, Invalid),
+        Ok((_, Err(_))) => return (None, Unreadable),
+        Err(status) => return (None, status),
+    };
+    match (
+        &profile.machine_id,
+        &profile.mac_machine_id,
+        &profile.dev_device_id,
+        &profile.sqm_id,
+    ) {
+        (None, None, None, None) => (None, Empty),
+        (Some(_), Some(_), Some(_), Some(_)) => (Some(profile), Complete),
+        _ => (Some(profile), Partial),
+    }
+}
+
+fn read_storage_fields(path: &Path) -> io::Result<StorageProfile> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let content = fs::read_to_string(path)?;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    if content.trim().is_empty() {
+        return Ok(StorageProfile::default());
+    }
+    let json: serde_json::Map<String, Value> =
+        serde_json::from_str(content).map_err(|_| ErrorKind::InvalidData)?;
+
+    fn nonblank(v: &Value) -> Option<&str> {
+        v.as_str().filter(|s| !s.trim().is_empty())
+    }
+    let get_field = |key: &str| {
+        json.get("telemetry")
+            .and_then(|obj| obj.get(key))
+            .and_then(nonblank)
+            .or_else(|| json.get(&format!("telemetry.{key}")).and_then(nonblank))
+            .map(str::to_owned)
+    };
+    Ok(StorageProfile {
+        machine_id: get_field("machineId"),
+        mac_machine_id: get_field("macMachineId"),
+        dev_device_id: get_field("devDeviceId"),
+        sqm_id: get_field("sqmId"),
+    })
+}
+
+/// Capturing a profile still requires every field.
+pub fn read_profile(storage_path: &Path) -> Result<DeviceProfile, String> {
+    let fields = read_storage_fields(storage_path).map_err(|e| match e.kind() {
+        ErrorKind::InvalidData => "parse_failed",
+        _ => "read_failed",
+    })?;
     Ok(DeviceProfile {
-        machine_id: get_field("machineId").ok_or("missing_machine_id")?,
-        mac_machine_id: get_field("macMachineId").ok_or("missing_mac_machine_id")?,
-        dev_device_id: get_field("devDeviceId").ok_or("missing_dev_device_id")?,
-        sqm_id: get_field("sqmId").ok_or("missing_sqm_id")?,
+        machine_id: fields.machine_id.ok_or("missing_machine_id")?,
+        mac_machine_id: fields.mac_machine_id.ok_or("missing_mac_machine_id")?,
+        dev_device_id: fields.dev_device_id.ok_or("missing_dev_device_id")?,
+        sqm_id: fields.sqm_id.ok_or("missing_sqm_id")?,
     })
 }
 

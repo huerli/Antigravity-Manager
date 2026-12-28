@@ -1831,20 +1831,31 @@ fn resolve_executable_path_with_running(
 pub fn get_user_data_dir_and_executable_path(
     target_ide: Option<&str>,
 ) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let (mut dirs, executable) = user_data_dir_candidates(target_ide);
+    (dirs.next(), executable)
+}
+
+/// Keep both candidates for read-only discovery. Existing writers still take only the first.
+pub(super) fn user_data_dir_candidates(
+    target_ide: Option<&str>,
+) -> (
+    impl Iterator<Item = std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+) {
     let config_user_data_dir = crate::modules::config::load_app_config()
         .ok()
         .and_then(|config| config.antigravity_args)
         .and_then(|args| extract_user_data_dir_from_args(&args));
 
     let (running_path, running_args) = get_process_info(target_ide);
-    let user_data_dir = config_user_data_dir.or_else(|| {
+    let dirs = config_user_data_dir.into_iter().chain(
         running_args
-            .as_deref()
-            .and_then(extract_user_data_dir_from_args)
-    });
+            .into_iter()
+            .filter_map(|args| extract_user_data_dir_from_args(&args)),
+    );
     let executable_path = resolve_executable_path_with_running(target_ide, running_path);
 
-    (user_data_dir, executable_path)
+    (dirs, executable_path)
 }
 
 /// Get --user-data-dir argument value (if exists)

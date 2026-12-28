@@ -4796,20 +4796,19 @@ fn clear_validation_blocked(account: &mut Account, force: bool) {
 /// Get device profile info: current storage.json + account bound profile
 #[derive(Debug, Serialize)]
 pub struct DeviceProfiles {
-    pub current_storage: Option<DeviceProfile>,
+    pub current_storage: Option<modules::device::StorageProfile>,
+    pub storage_status: modules::device::StorageStatus,
     pub bound_profile: Option<DeviceProfile>,
     pub history: Vec<DeviceProfileVersion>,
     pub baseline: Option<DeviceProfile>,
 }
 
 pub fn get_device_profiles(account_id: &str) -> Result<DeviceProfiles, String> {
-    // In headless/Docker mode, storage.json may not exist - handle gracefully
-    let current = crate::modules::device::get_storage_path(None)
-        .ok()
-        .and_then(|path| crate::modules::device::read_profile(&path).ok());
     let account = load_account(account_id)?;
+    let (current_storage, storage_status) = modules::device::current_storage();
     Ok(DeviceProfiles {
-        current_storage: current,
+        current_storage,
+        storage_status,
         bound_profile: account.device_profile.clone(),
         history: account.device_history.clone(),
         baseline: crate::modules::device::load_global_original(),
@@ -5044,7 +5043,8 @@ pub(crate) fn read_active_clients_status(
         acp_email: None,
     };
 
-    // Fallback if index has current_account_id and current_target_ide
+    // A first import also sets current_account_id. Only a legacy index with a
+    // target records a client switch. Otherwise let the local probes decide.
     if status.classic_account_id.is_none()
         && status.ide_account_id.is_none()
         && status.agy_account_id.is_none()
@@ -5057,7 +5057,8 @@ pub(crate) fn read_active_clients_status(
                 Some("acp" | "plugin" | "ide-plugin") => {
                     status.acp_account_id = Some(curr_id.clone())
                 }
-                _ => status.classic_account_id = Some(curr_id.clone()),
+                Some(_) => status.classic_account_id = Some(curr_id.clone()),
+                None => {}
             }
         }
     }

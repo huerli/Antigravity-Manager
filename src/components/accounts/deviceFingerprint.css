@@ -132,7 +132,39 @@
     gap: 4px;
     color: var(--fp-secondary);
 }
+.ag-fp-storage {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-inline-start: auto;
+}
+.ag-fp button.ag-fp-reload {
+    min-height: 28px;
+    padding: 5px 7px;
+}
+.ag-fp .ag-fp-storage-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    margin: 0 0 12px;
+    color: var(--fp-secondary);
+    font-size: 12px;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+}
+.ag-fp-storage-hint svg {
+    flex: none;
+    margin-top: 3px;
+}
+.ag-fp-badge.invalid,
+.ag-fp-badge.unreadable {
+    color: var(--bad);
+}
 .ag-fp-badge.different {
+    background: var(--sel);
+    color: var(--seltext);
+}
+.ag-fp-badge.partial {
     background: var(--warnbg);
     color: var(--warning);
 }
