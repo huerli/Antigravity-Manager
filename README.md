@@ -6,7 +6,7 @@ The desktop sidebar has five entries. **Dashboard** now includes account managem
 
 To copy one refresh token, open **Details** or **Resolve** and click **Copy RT**. For multiple accounts, select them under **Bulk actions**, then choose **Export selected → Copy JSON**. The arrow beside either copy button lets you choose between one token per line in preview order and a JSON array of email addresses and refresh tokens. Paste credentials only into trusted destinations.
 
-On a new computer, start Classic once. You can import a valid account JSON file in the manager while online without signing in to Classic first. On the dashboard, select **Classic** and click the account card to switch. Importing alone leaves the client unchanged.
+On a new computer, start Classic once. While online, import an account JSON file or paste a valid refresh token under **Add account**. Select **Classic** on the dashboard and click the account card to switch. A successful import confirms that the manager accepted the account. If the official app still asks you to sign in or review its terms, complete those steps there and check the account in the manager.
 
 To check local storage, open **Device profile** under **Details** or **Resolve**. Importing an account does not transfer the previous computer’s local IDs. Classic on Windows normally reads `%APPDATA%\Antigravity\User\globalStorage\storage.json`. If you use a custom data directory, start the client and click the refresh icon beside the status. Missing fields appear as dashes. Reloading leaves local files and account bindings unchanged.
 

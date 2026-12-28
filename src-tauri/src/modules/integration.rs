@@ -1659,6 +1659,37 @@ fn requires_unified_classic_full_restart(
         .unwrap_or(marker_exists || scope_exists)
 }
 
+pub(super) fn requires_native_classic_login(version: Option<&str>) -> bool {
+    cfg!(target_os = "windows") && version.is_some_and(uses_unified_app_keyring)
+}
+
+/// The App can be installed and running before its first sign-in creates
+/// the profile directory. Prepare it before closing the user's window.
+fn prepare_classic_profile(root: &std::path::Path) -> Result<(), String> {
+    let profile = root.join("antigravity");
+    fs::create_dir_all(&profile)
+        .map_err(|e| format!("Cannot open the Antigravity App profile directory: {e}"))
+}
+
+fn confirm_classic_restart(account: &Account) -> Result<(), String> {
+    // Starting the launcher alone does not confirm a switch. Give the App
+    // time to reopen, then check the active session once, without file fallback.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !process::is_antigravity_running(Some("classic")) {
+        if Instant::now() >= deadline {
+            return Err("Antigravity App did not start. Open the App and retry the switch.".into());
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+    let login = read_from_system_keyring_passive(true)?;
+    if !login.is_some_and(|state| {
+        !state.refresh_token.is_empty() && state.refresh_token == account.token.refresh_token
+    }) {
+        return Err("Antigravity App did not retain the selected login. Complete sign-in in the App and retry.".into());
+    }
+    Ok(())
+}
+
 fn execute_desktop_account_switch(
     app_handle: &tauri::AppHandle,
     account: &crate::models::Account,
@@ -1750,13 +1781,19 @@ fn execute_desktop_account_switch(
     // state. The marker is only a process-mode signal; this does not attempt to decode or
     // overwrite client-owned safeStorage data.
     let (unified_marker_exists, credential_scope_exists) = unified_classic_session_markers_exist();
+    let app_version =
+        version::get_antigravity_version_with_path(effective_target, active_exe_path.as_deref())
+            .ok()
+            .map(|v| v.short_version);
+    let confirm_native_login =
+        target_ide == Some("classic") && requires_native_classic_login(app_version.as_deref());
+    if confirm_native_login {
+        prepare_classic_profile(&agy_dir()?)?;
+    }
     let unified_classic_session = requires_unified_classic_full_restart(
         effective_target,
         is_ide,
-        version::get_antigravity_version_with_path(effective_target, active_exe_path.as_deref())
-            .ok()
-            .map(|v| v.short_version)
-            .as_deref(),
+        app_version.as_deref(),
         unified_marker_exists,
         credential_scope_exists,
     );
@@ -1925,13 +1962,17 @@ fn execute_desktop_account_switch(
         // 若切号前外部客户端原本就没有处于运行状态，且启动失败原因是找不到客户端可执行文件
         // （例如纯反代服务模式、未安装 GUI 客户端或无头环境）：
         // 此时凭据和配置已经写入成功，降级处理并记录信息，避免让整个切号操作报错中断。
-        if !running && process::is_client_executable_missing(&e) {
+        if !confirm_native_login && !running && process::is_client_executable_missing(&e) {
             crate::modules::logger::log_info(
                 "[Desktop] Client executable not found and was not running before switch; credentials applied successfully.",
             );
         } else {
             return Err(e);
         }
+    }
+
+    if confirm_native_login {
+        confirm_classic_restart(account)?;
     }
 
     // 4. 更新托盘
@@ -2817,12 +2858,15 @@ pub(crate) fn read_agy_credentials(
     }
 }
 
-/// Passive status detection reader for system credentials:
-/// uses single-flight coordination, short TTL cache, and denial cooldown on macOS,
-/// falling back cleanly to passwordless local credential files when Keychain is denied or absent.
+/// A missing active Windows App login must not be replaced by an old CLI
+/// mirror. Preserve the fallback for clients which actually support it.
 pub(crate) fn read_from_system_keyring_passive(
-) -> Result<crate::modules::migration::ImportedOAuthState, String> {
-    read_system_credentials()
+    native_only: bool,
+) -> Result<Option<crate::modules::migration::ImportedOAuthState>, String> {
+    if native_only {
+        return read_keyring_entry(AgySession::detect(&agy_dir()?)?, false);
+    }
+    read_system_credentials().map(Some)
 }
 
 fn verify_agy_credentials(expected: &str, stored: &str) -> Result<(), String> {

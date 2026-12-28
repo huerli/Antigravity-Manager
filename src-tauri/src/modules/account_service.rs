@@ -2,6 +2,36 @@ use crate::models::{Account, TokenData};
 use crate::modules;
 use crate::proxy::proxy_pool::AddAccountProxyOptions;
 
+/// A successful refresh may rotate the grant. Keep the input only when no replacement was issued.
+pub(super) fn imported_token(
+    response: modules::oauth::TokenResponse,
+    original_refresh_token: &str,
+    email: &str,
+    project_id: Option<String>,
+    is_gcp_tos: bool,
+) -> TokenData {
+    let refresh_token = response
+        .refresh_token
+        .filter(|rt| !rt.trim().is_empty())
+        .unwrap_or_else(|| original_refresh_token.to_owned());
+    let mut token = TokenData::new(
+        response.access_token,
+        refresh_token,
+        response.expires_in,
+        Some(email.to_owned()),
+        project_id,
+        None,
+        is_gcp_tos,
+        response.id_token,
+    )
+    .with_oauth_client_key(response.oauth_client_key);
+    if !response.token_type.trim().is_empty() {
+        token.token_type = response.token_type;
+    }
+    token.normalize_consumer_unified_client();
+    token
+}
+
 /// 账号服务层 - 彻底解除对 Tauri 运行时的依赖
 pub struct AccountService {
     pub integration: crate::modules::integration::SystemManager,
@@ -95,18 +125,13 @@ impl AccountService {
         .ok();
 
         // 4. 构造 TokenData
-        let mut token = TokenData::new(
-            token_res.access_token.clone(),
-            refresh_token.to_string(),
-            token_res.expires_in,
-            Some(user_info.email.clone()),
+        let token = imported_token(
+            token_res,
+            refresh_token,
+            &user_info.email,
             project_id,
-            None,
-            false, // 个人账号默认不开启 GCP TOS
-            token_res.id_token.clone(),
-        )
-        .with_oauth_client_key(token_res.oauth_client_key.clone());
-        token.normalize_consumer_unified_client();
+            false,
+        );
 
         // 5. 持久化
         let mut account =

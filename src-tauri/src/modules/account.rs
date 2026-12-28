@@ -5145,19 +5145,28 @@ fn probe_active_clients(index: &AccountIndex, status: &mut crate::models::Active
     let classic_db = crate::modules::db::get_db_path(Some("classic"))
         .ok()
         .filter(|path| path.exists());
-    let is_classic_v2 =
-        crate::modules::version::get_antigravity_version_with_path(Some("classic"), None)
-            .map(|v| {
-                crate::modules::version::compare_version(&v.short_version, "2.0.0")
-                    != std::cmp::Ordering::Less
-            })
-            .unwrap_or(classic_db.is_none());
+    let classic_version =
+        modules::version::get_antigravity_version_with_path(Some("classic"), None)
+            .ok()
+            .map(|v| v.short_version);
+    let is_classic_v2 = classic_version
+        .as_deref()
+        .map(|v| modules::version::compare_version(v, "2.0.0") != std::cmp::Ordering::Less)
+        .unwrap_or(classic_db.is_none());
 
     // The original desktop keyring can also be used by legacy agy versions.
     let keyring_acc = if is_classic_v2 {
-        crate::modules::integration::read_from_system_keyring_passive()
-            .ok()
-            .and_then(|st| find_by_rt(&st.refresh_token))
+        let native =
+            modules::integration::requires_native_classic_login(classic_version.as_deref());
+        match modules::integration::read_from_system_keyring_passive(native) {
+            Ok(Some(st)) => find_by_rt(&st.refresh_token),
+            Ok(None) => {
+                // A signed-out App must allow re-selecting the last account.
+                status.classic_account_id = None;
+                None
+            }
+            Err(_) => None, // A transient lookup failure is not a sign-out.
+        }
     } else {
         None
     };
@@ -8079,48 +8088,27 @@ pub async fn batch_import_accounts_logic(
                             .await
                             .ok();
 
-                    let is_gcp_tos = if crate::modules::oauth::is_gcp_enterprise_client(
+                    // 4. Preserve the account's project and independent OAuth grants on re-import.
+                    let existing = load_account(&account_id).ok();
+                    let previous = existing.as_ref().map(|account| &account.token);
+                    let is_gcp_tos = crate::modules::oauth::is_gcp_enterprise_client(
                         token_res.oauth_client_key.as_deref(),
-                    ) {
-                        true
-                    } else if let Ok(existing_acc) = load_account(&account_id) {
-                        existing_acc.token.is_gcp_tos
-                    } else {
-                        false
-                    };
-
-                    // 4. 构造 TokenData 与 Account（若为既有账号，保留原有偏好与配额数据原地更新，杜绝重复凭据文件！）
-                    let mut account = if let Ok(mut existing_acc) = load_account(&account_id) {
-                        let mut token_data = crate::models::TokenData::new(
-                            token_res.access_token,
-                            rt,
-                            token_res.expires_in,
-                            Some(real_email.clone()),
-                            project_id.or(existing_acc.token.project_id.clone()),
-                            None,
-                            is_gcp_tos,
-                            token_res.id_token,
-                        )
-                        .with_oauth_client_key(token_res.oauth_client_key);
-                        token_data.normalize_consumer_unified_client();
+                    ) || previous.is_some_and(|token| token.is_gcp_tos);
+                    let mut token_data = modules::account_service::imported_token(
+                        token_res,
+                        &rt,
+                        &real_email,
+                        project_id.or_else(|| previous.and_then(|token| token.project_id.clone())),
+                        is_gcp_tos,
+                    );
+                    let mut account = if let Some(mut existing_acc) = existing {
+                        token_data.merge_authorization(&existing_acc.token);
                         existing_acc.token = token_data;
                         existing_acc.name = user_info.get_display_name();
                         existing_acc.email = real_email.clone();
                         existing_acc.update_last_used();
                         existing_acc
                     } else {
-                        let mut token_data = crate::models::TokenData::new(
-                            token_res.access_token,
-                            rt,
-                            token_res.expires_in,
-                            Some(real_email.clone()),
-                            project_id,
-                            None,
-                            is_gcp_tos,
-                            token_res.id_token,
-                        )
-                        .with_oauth_client_key(token_res.oauth_client_key);
-                        token_data.normalize_consumer_unified_client();
                         let mut new_acc = crate::models::Account::new(
                             account_id.clone(),
                             real_email.clone(),
