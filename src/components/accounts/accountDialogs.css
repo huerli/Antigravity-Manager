@@ -142,6 +142,26 @@
     color: var(--ring-warn);
     font-weight: 600;
 }
+.ag-account-dialog .ag-weekly-detail h3,
+.ag-weekly-detail .ag-allowance {
+    justify-content: center;
+}
+.ag-weekly-detail .ag-allowance {
+    gap: 18px;
+    padding-block: 2px 8px;
+    line-height: 1.7;
+}
+.ag-weekly-detail .ag-allowance svg {
+    width: 78px;
+    height: 78px;
+}
+.ag-weekly-detail .ag-allowance b {
+    display: block;
+    color: var(--ink);
+}
+.ag-weekly-detail .ag-balance strong {
+    font-size: 25px;
+}
 .ag-noquota {
     font-size: 13px;
     margin-top: 3px;

@@ -6,6 +6,7 @@ import {
     models,
     pct,
     quotaWindows,
+    weeklyColor,
     type QuotaWindow,
     type Model,
     type Row,
@@ -36,7 +37,19 @@ function CycleBar({ progress }: { progress: number | null }) {
     );
 }
 
-function CycleInfo({ row, selected, now, id }: { row: Row; selected: Selection; now: number; id: string }) {
+function CycleInfo({
+    row,
+    selected,
+    now,
+    id,
+    recovery = false,
+}: {
+    row: Row;
+    selected: Selection;
+    now: number;
+    id: string;
+    recovery?: boolean;
+}) {
     const { t } = useTranslation();
     const { model, period } = selected;
     const value = row[model][period];
@@ -50,6 +63,17 @@ function CycleInfo({ row, selected, now, id }: { row: Row; selected: Selection; 
     const stamp =
         date &&
         `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    if (row.weeklyOnly) {
+        return (
+            <span id={id} className={recovery ? 'ag-recovery' : 'ag-week-stamp'}>
+                <span>
+                    {selected.pinned ? <Pin size={12} /> : <Clock3 size={12} />}
+                    {t('grid.weekReset')}
+                </span>
+                {date ? <time dateTime={date.toISOString()}>{stamp}</time> : <b>—</b>}
+            </span>
+        );
+    }
     return (
         <span id={id} className="ag-cycle-info" data-model={model}>
             <CycleBar progress={progress} />
@@ -91,7 +115,9 @@ type CardProps = {
 };
 export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
     const { t } = useTranslation();
-    const { account, tier, abnormal } = row;
+    const { account, tier, abnormal, weeklyOnly } = row;
+    const cardModels: readonly Model[] = weeklyOnly ? ['Gemini'] : models;
+    const periods: readonly QuotaWindow[] = weeklyOnly ? ['weekly'] : quotaWindows;
     const priority = order.priorities.get(row);
     const { id, email, custom_label } = account;
     const { switching, failure, currentId, client, marked, selectCard, showDetails } = workspace;
@@ -102,11 +128,16 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
     const checked = marked?.has(id);
     const [selected, setSelected] = useState<Selection>();
     const infoId = useId();
-    const inspecting = selected && !marked && !switching;
-    // A pin belongs to the focused quota button, not to a later client or batch selection.
+    const inspecting =
+        selected &&
+        !marked &&
+        !switching &&
+        cardModels.includes(selected.model) &&
+        periods.includes(selected.period);
+    // Release the pin whenever the card's account context changes.
     useEffect(() => {
         setSelected(undefined);
-    }, [!!marked, !!switching, client]);
+    }, [!!marked, !!switching, client, tier]);
     function preview(model: Model, period: QuotaWindow) {
         setSelected((prev) => (prev?.pinned ? prev : { model, period, pinned: false }));
     }
@@ -130,7 +161,8 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
     }
     const classes = [
         'ag-choice-cell',
-        inspecting && 'ag-inspecting',
+        weeklyOnly && 'ag-weekly-only',
+        inspecting && !weeklyOnly && 'ag-inspecting',
         current && 'ag-active',
         abnormal && 'ag-restricted',
         pending && 'ag-pending',
@@ -174,7 +206,7 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
             <Check size={14} />
             {state}
         </>
-    ) : suggestion ? (
+    ) : suggestion && cardModels.includes(suggestion) ? (
         <span className={suggestion === 'Claude' ? 'ag-claude' : ''}>
             {t('wb.suggest', { model: suggestion })}
         </span>
@@ -214,11 +246,20 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                             {custom_label && <span className="ag-dim break-all">{custom_label}</span>}
                         </span>
                     </span>
-                    {order.sort.field === 'reset' && (
+                    {weeklyOnly && inspecting ? (
+                        <CycleInfo
+                            id={infoId}
+                            row={row}
+                            selected={selected}
+                            now={order.now}
+                            recovery={order.sort.field === 'reset'}
+                        />
+                    ) : order.sort.field === 'reset' ? (
                         <RecoveryStamp next={order.recoveries.get(id)} now={order.now} />
-                    )}
-                    {priority && <PriorityStamp gemini={row.Gemini} now={order.now} />}
-                    {inspecting && (selected.pinned || current) && (
+                    ) : priority || weeklyOnly ? (
+                        <PriorityStamp gemini={row.Gemini} now={order.now} weeklyOnly={weeklyOnly} />
+                    ) : null}
+                    {!weeklyOnly && inspecting && (selected.pinned || current) && (
                         <span className="ag-cycle-badge">
                             {selected.pinned ? <Pin size={12} /> : <Check size={12} />}
                             <span>{selected.pinned ? t('grid.cyclePinned') : t('grid.active')}</span>
@@ -234,17 +275,19 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                     className="ag-numbers"
                     onPointerLeave={() => setSelected((s) => (s?.pinned ? s : undefined))}
                 >
-                    {models.map((model) => (
+                    {cardModels.map((model) => (
                         <span key={model} className="ag-num" data-model={model}>
-                            <span>
-                                <ModelIcon model={model} />
-                                {model}
-                            </span>
-                            {quotaWindows.map((period) => {
+                            {!weeklyOnly && (
+                                <span>
+                                    <ModelIcon model={model} />
+                                    {model}
+                                </span>
+                            )}
+                            {periods.map((period) => {
                                 const value = row[model][period];
                                 const remaining = value?.percentage ?? null;
                                 const progress = cycleProgress(period, value?.resetTime, order.now);
-                                const sorted = model === 'Gemini' && order.sort.field === period;
+                                const sorted = !weeklyOnly && model === 'Gemini' && order.sort.field === period;
                                 const active =
                                     inspecting && selected.model === model && selected.period === period;
                                 const pinned = active && selected.pinned;
@@ -260,6 +303,11 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                                         ]
                                             .filter(Boolean)
                                             .join(' ')}
+                                        style={
+                                            weeklyOnly
+                                                ? ({ '--fill': weeklyColor(remaining) } as CSSProperties)
+                                                : undefined
+                                        }
                                         data-period={period}
                                         disabled={!!marked || !!switching}
                                         aria-label={[
@@ -287,6 +335,12 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                                         }}
                                     >
                                         <span className="ag-twin-label">
+                                            {weeklyOnly && (
+                                                <>
+                                                    <ModelIcon model={model} />
+                                                    {model}
+                                                </>
+                                            )}
                                             <small>{period === '5h' ? '5h' : t('grid.weekQuota')}</small>
                                             <b className={remaining === 0 ? 'ag-red' : ''}>
                                                 {pct(remaining)}
@@ -298,14 +352,16 @@ export function AccountCard({ row, workspace, order, suggestion }: CardProps) {
                                         <span className="ag-meter" aria-hidden="true">
                                             {value && <i style={{ width: pct(remaining) }} />}
                                         </span>
-                                        <CycleBar progress={progress} />
+                                        {!weeklyOnly && <CycleBar progress={progress} />}
                                     </button>
                                 );
                             })}
                         </span>
                     ))}
                 </span>
-                {inspecting && <CycleInfo id={infoId} row={row} selected={selected} now={order.now} />}
+                {!weeklyOnly && inspecting && (
+                    <CycleInfo id={infoId} row={row} selected={selected} now={order.now} />
+                )}
                 <span
                     role="status"
                     aria-atomic="true"

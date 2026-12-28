@@ -15,6 +15,17 @@ export type QuotaWindow = (typeof quotaWindows)[number];
 export type Period = QuotaWindow | 'weighted';
 export const pct = (n: number | null) => (n === null ? '—' : n + '%');
 
+export function weeklyColor(percentage: number | null) {
+    if (percentage === null) return 'var(--mut)';
+    return percentage <= 10 ? 'var(--bad)' : percentage <= 30 ? 'var(--warning)' : 'var(--good)';
+}
+
+export function countdownParts(end: number, now: number) {
+    const minutes = Math.max(0, Math.ceil((end - now) / 60_000));
+    const days = Math.floor(minutes / 1440);
+    return [days, Math.floor(minutes / 60) % 24, days ? 0 : minutes % 60];
+}
+
 export interface Allowance {
     percentage: number;
     resetTime?: number;
@@ -77,9 +88,12 @@ function quotas(account: Account, model: Model): Windows {
     return weekly ? { '5h': null, weekly: value } : { '5h': value, weekly: null };
 }
 export function describeAccount(account: Account) {
+    const tier = getAccountTier(account);
     return {
         account,
-        tier: getAccountTier(account),
+        tier,
+        // Presentation only. Keep the server's original windows for pool statistics.
+        weeklyOnly: tier === 'plus' || tier === 'free',
         abnormal: isAccountAbnormal(account),
         Gemini: quotas(account, 'Gemini'),
         Claude: quotas(account, 'Claude'),

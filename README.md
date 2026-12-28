@@ -10,7 +10,7 @@ On a new computer, start Classic once. While online, import an account JSON file
 
 To check local storage, open **Device profile** under **Details** or **Resolve**. Importing an account does not transfer the previous computer’s local IDs. Classic on Windows normally reads `%APPDATA%\Antigravity\User\globalStorage\storage.json`. If you use a custom data directory, start the client and click the refresh icon beside the status. Missing fields appear as dashes. Reloading leaves local files and account bindings unchanged.
 
-Each card shows the remaining 5-hour and weekly quotas for Gemini and Claude. A dash means the quota is unknown. Sort by the next Gemini reset (earliest first) or the remaining 5-hour or weekly quota (highest first). Reverse the order by clicking the same option again or using the arrow next to the compact menu. Missing values stay at the end. The tray restores the main window. In lightweight mode, closing it releases the WebView.
+Plus and Free account cards and details show only the weekly Gemini quota and reset time. Hover over or click the quota bar for the exact time. Other plans show 5-hour and weekly quotas for Gemini and Claude. A dash means the quota is unknown. Sort by the next Gemini reset (earliest first) or the remaining 5-hour or weekly quota (highest first). Reverse the order by clicking the same option again or using the arrow next to the compact menu. Missing values stay at the end. The tray restores the main window. In lightweight mode, closing it releases the WebView.
 
 Older screenshots and examples below may refer to the API proxy, relay, user token and IP management pages or the Mini window. These controls have been removed from the desktop interface. Existing server settings are preserved.
 

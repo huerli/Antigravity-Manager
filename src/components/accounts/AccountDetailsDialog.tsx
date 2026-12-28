@@ -1,10 +1,10 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Check, Copy, ExternalLink, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { openAccountLink } from '../../services/accountService';
 import { useAccountStore } from '../../stores/useAccountStore';
 import { accountIssue } from '../../utils/accountIssue';
-import { models, type Allowance, type Row } from '../../utils/accountOverview';
+import { countdownParts, models, weeklyColor, type Allowance, type Row } from '../../utils/accountOverview';
 import { copyToClipboard } from '../../utils/clipboard';
 import { formatQuotaTime } from '../../utils/format';
 import { Dialog } from '../layout/Workbench';
@@ -12,10 +12,33 @@ import './accountDialogs.css';
 
 const circumference = 2 * Math.PI * 18;
 
-function QuotaRing({ label, value }: { label: string; value: Allowance | null }) {
+function WeeklyReset({ end }: { end: number }) {
+    const { t } = useTranslation();
+    const [now, setNow] = useState(Date.now);
+    useEffect(() => {
+        if (end <= now) return;
+        const timer = window.setTimeout(() => setNow(Date.now()), Math.min(end - now, 30_000));
+        return () => window.clearTimeout(timer);
+    }, [end, now]);
+    const time = countdownParts(end, now)
+        .map((n, i) => (n ? n + t(`grid.priorityUnits.${i}`) : ''))
+        .join('');
+    return <b>{end <= now ? t('grid.cycleDue') : t('grid.cycleLeft', { time })}</b>;
+}
+
+function QuotaRing({
+    label,
+    value,
+    weeklyOnly = false,
+}: {
+    label?: string;
+    value: Allowance | null;
+    weeklyOnly?: boolean;
+}) {
     const { t, i18n } = useTranslation();
     const left = value?.percentage;
     const reset = formatQuotaTime(value?.resetTime, i18n.language);
+    const tint = weeklyOnly ? weeklyColor(left ?? null) : undefined;
     return (
         <div className="ag-allowance">
             <svg viewBox="0 0 44 44" aria-hidden="true" fill="none" strokeWidth="3.8">
@@ -32,7 +55,7 @@ function QuotaRing({ label, value }: { label: string; value: Allowance | null })
                                 cx="22"
                                 cy="22"
                                 r="18"
-                                stroke="var(--warning)"
+                                stroke={tint ?? 'var(--warning)'}
                                 strokeWidth="2"
                                 strokeOpacity=".5"
                                 strokeDasharray="2.5 3.5"
@@ -42,7 +65,7 @@ function QuotaRing({ label, value }: { label: string; value: Allowance | null })
                                 cx="22"
                                 cy="22"
                                 r="18"
-                                stroke={left <= 20 ? 'var(--warning)' : 'var(--ring-color)'}
+                                stroke={tint ?? (left <= 20 ? 'var(--warning)' : 'var(--ring-color)')}
                                 strokeDasharray={circumference}
                                 strokeDashoffset={circumference * (1 - left / 100)}
                                 strokeLinecap="round"
@@ -53,17 +76,24 @@ function QuotaRing({ label, value }: { label: string; value: Allowance | null })
                 )}
             </svg>
             <div>
-                <span>{label}</span>
+                {label && <span>{label}</span>}
                 {left === undefined ? (
                     <div className="ag-noquota">— {t('accounts.no_data')}</div>
                 ) : (
                     <>
                         <div className={left === 0 ? 'ag-balance ag-exhausted' : 'ag-balance'}>
                             {left > 0 && t('wb.remaining')}
-                            <strong>{left}%</strong>
+                            <strong style={{ color: tint }}>{left}%</strong>
                             {left === 0 && t('accounts.details.exhausted')}
                         </div>
-                        {reset && <span>{t('accounts.details.reset', { time: reset })}</span>}
+                        {weeklyOnly && value?.resetTime !== undefined && (
+                            <WeeklyReset key={value.resetTime} end={value.resetTime} />
+                        )}
+                        {reset ? (
+                            <span>{t('accounts.details.reset', { time: reset })}</span>
+                        ) : (
+                            weeklyOnly && <span>{t('grid.cycleUnknown')}</span>
+                        )}
                     </>
                 )}
             </div>
@@ -118,7 +148,9 @@ export default function AccountDetailsDialog({ row, onClose, children }: { row: 
     const busy = !!request?.pending;
     const listFailed = useAccountStore((s) => s.accountListFailed);
     const failed = request?.failedAt !== undefined || listFailed;
-    const hasData = models.some((model) => row[model]['5h'] || row[model].weekly);
+    const hasData = row.weeklyOnly
+        ? !!row.Gemini.weekly
+        : models.some((model) => row[model]['5h'] || row[model].weekly);
     const stamp = formatQuotaTime(account.quota?.last_updated, i18n.language);
     const title = t('accounts.details.title');
     const retry = failed || !hasData;
@@ -157,11 +189,11 @@ export default function AccountDetailsDialog({ row, onClose, children }: { row: 
                     </div>
                 </div>
             }
-            actions={!abnormal && !retry && reload}
+            actions={!abnormal && (!retry || (row.weeklyOnly && !hasData && !failed)) && reload}
         >
             {abnormal ? (
                 <AccountNotice row={row} />
-            ) : !hasData ? (
+            ) : !hasData && (!row.weeklyOnly || failed) ? (
                 <div className="ag-account-notice" role="status">
                     <h3>{t(failed ? 'accounts.details.failed' : 'accounts.no_data')}</h3>
                     <p>{t(request?.timeout ? 'accounts.details.timeout' : 'accounts.details.unavailable')}</p>
@@ -182,26 +214,36 @@ export default function AccountDetailsDialog({ row, onClose, children }: { row: 
                             {reload}
                         </div>
                     )}
-                    <div>
-                        {models.map((model) => (
-                            <section className="ag-quota-group" key={model}>
-                                <h3>
-                                    <span aria-hidden="true">{model === 'Gemini' ? '✦' : '✳'}</span>
-                                    {model}
-                                </h3>
-                                <div className="ag-quota-pair">
-                                    <QuotaRing
-                                        label={t('accounts.quota_window_5h')}
-                                        value={row[model]['5h']}
-                                    />
-                                    <QuotaRing
-                                        label={t('accounts.quota_window_weekly')}
-                                        value={row[model].weekly}
-                                    />
-                                </div>
-                            </section>
-                        ))}
-                    </div>
+                    {row.weeklyOnly ? (
+                        <section className="ag-quota-group ag-weekly-detail">
+                            <h3>
+                                <span aria-hidden="true">✦</span>
+                                Gemini {t('grid.weekQuota')}
+                            </h3>
+                            <QuotaRing weeklyOnly value={row.Gemini.weekly} />
+                        </section>
+                    ) : (
+                        <div>
+                            {models.map((model) => (
+                                <section className="ag-quota-group" key={model}>
+                                    <h3>
+                                        <span aria-hidden="true">{model === 'Gemini' ? '✦' : '✳'}</span>
+                                        {model}
+                                    </h3>
+                                    <div className="ag-quota-pair">
+                                        <QuotaRing
+                                            label={t('accounts.quota_window_5h')}
+                                            value={row[model]['5h']}
+                                        />
+                                        <QuotaRing
+                                            label={t('accounts.quota_window_weekly')}
+                                            value={row[model].weekly}
+                                        />
+                                    </div>
+                                </section>
+                            ))}
+                        </div>
+                    )}
                 </>
             )}
             {children}

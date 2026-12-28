@@ -377,6 +377,65 @@
     height: 2px;
     margin-block: 1px;
 }
+/* Reserve the same body height as the two-model cards when a whole row is weekly-only. */
+.ag-shell .ag-weekly-only .ag-choice-body {
+    min-height: 196px;
+}
+.ag-shell .ag-weekly-only .ag-numbers {
+    grid-template-columns: minmax(0, 1fr);
+    margin-block: auto;
+}
+.ag-shell .ag-weekly-only .ag-name {
+    flex-wrap: nowrap;
+}
+.ag-shell .ag-weekly-only .ag-name bdi {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.ag-shell .ag-week-stamp {
+    display: grid;
+    justify-items: end;
+    flex: none;
+    color: var(--mut);
+    font-size: 11px;
+    line-height: 17px;
+}
+.ag-shell .ag-week-stamp > span {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.ag-shell .ag-week-stamp time {
+    color: var(--ag-brand);
+    font-weight: 600;
+}
+.ag-shell .ag-weekly-only .ag-period {
+    gap: 6px;
+    padding-block: 8px;
+    border-radius: 6px;
+}
+.ag-shell .ag-weekly-only .ag-twin-label {
+    align-items: center;
+    font-size: 13px;
+    color: var(--ink);
+}
+.ag-shell .ag-weekly-only .ag-twin-label b {
+    margin-inline-start: auto;
+    font-size: 16px;
+    color: var(--fill);
+}
+.ag-shell .ag-weekly-only .ag-twin-label small.ag-green {
+    margin-inline-start: 0;
+}
+.ag-shell .ag-weekly-only .ag-period .ag-meter {
+    height: 5px;
+    margin: 0;
+    background: color-mix(in srgb, var(--mut) 16%, transparent);
+}
+.ag-shell .ag-weekly-only .ag-num .ag-period[aria-pressed='true'] {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 53%, var(--line));
+}
 .ag-shell .ag-account-filters select,
 .ag-shell .ag-batch {
     font-size: 12px;
@@ -837,6 +896,12 @@
     }
 }
 @container acctcard (max-width:280px) {
+    .ag-shell .ag-weekly-only .ag-choice-hit[aria-pressed] + .ag-choice-body .ag-card-top:has(.ag-priority) {
+        padding-inline-end: 22px;
+    }
+    .ag-shell .ag-weekly-only .ag-choice-hit[aria-pressed] + .ag-choice-body .ag-card-top:has(.ag-priority) .ag-identity {
+        padding-inline-end: 0;
+    }
     .ag-shell .ag-card-top:has(.ag-recovery) {
         display: grid;
         grid-template-columns: minmax(0, 1fr);

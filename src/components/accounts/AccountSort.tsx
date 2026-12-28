@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUp, ArrowUpDown, Clock3, Sparkles } from 'lucide-react';
 import { formatQuotaTime } from '../../utils/format';
-import { models, quotaWindows, type QuotaWindow, type Row } from '../../utils/accountOverview';
+import { countdownParts, models, quotaWindows, type QuotaWindow, type Row } from '../../utils/accountOverview';
 import type { ClientTarget } from '../../utils/dashboardGreeting';
 import { dashboardView, rememberView, sortFields, type Sort } from './dashboardView';
 import { useSegmentMotion } from './useSegmentMotion';
@@ -37,6 +37,7 @@ function comparePriority(a: Priority, b: Priority, cutoff: number) {
 function nextRecovery(row: Row, now: number): Recovery | undefined {
     let next: Recovery | undefined;
     for (const period of quotaWindows) {
+        if (row.weeklyOnly && period !== 'weekly') continue;
         const time = row.Gemini[period]?.resetTime;
         if (time && time > now && (!next || time < next.time)) next = { time, period };
     }
@@ -220,7 +221,15 @@ export function AccountSort({
     );
 }
 
-export function PriorityStamp({ gemini, now }: { gemini: Row['Gemini']; now: number }) {
+export function PriorityStamp({
+    gemini,
+    now,
+    weeklyOnly,
+}: {
+    gemini: Row['Gemini'];
+    now: number;
+    weeklyOnly: boolean;
+}) {
     const { t, i18n } = useTranslation();
     function countdown(label: string, end?: number) {
         if (!end || end <= now)
@@ -230,10 +239,7 @@ export function PriorityStamp({ gemini, now }: { gemini: Row['Gemini']; now: num
                     <span>{end ? t('grid.cycleDue') : '—'}</span>
                 </span>
             );
-        const minutes = Math.ceil((end - now) / 60_000);
-        const days = Math.floor(minutes / 1440);
-        const hours = Math.floor(minutes / 60) % 24;
-        const parts = [days, hours, days ? 0 : minutes % 60];
+        const parts = countdownParts(end, now);
         const text = parts.map((n, i) => (n ? n + t(`grid.priorityUnits.${i}`) : '')).join('');
         const date = new Date(end);
         return (
@@ -251,7 +257,7 @@ export function PriorityStamp({ gemini, now }: { gemini: Row['Gemini']; now: num
     return (
         <span className="ag-priority">
             {countdown('7d', gemini.weekly?.resetTime)}
-            {countdown('5h', gemini['5h']?.resetTime)}
+            {!weeklyOnly && countdown('5h', gemini['5h']?.resetTime)}
         </span>
     );
 }
