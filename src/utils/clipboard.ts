@@ -4,14 +4,16 @@
  * 浏览器限制：在非安全上下文（非 HTTPS 或 localhost）下，navigator.clipboard 是 undefined。
  * 本函数通过 execCommand('copy') 提供回退方案，确保在 HTTP 环境（如 Docker IP 访问）下也能正常工作。
  */
-export async function copyToClipboard(text: string): Promise<boolean> {
+export async function copyToClipboard(text: string, signal?: AbortSignal): Promise<boolean> {
+    if (signal?.aborted) return false;
     // 1. 尝试现代 Clipboard API
     if (navigator.clipboard && window.isSecureContext) {
         try {
             await navigator.clipboard.writeText(text);
             return true;
-        } catch (err) {
-            console.error('Clipboard API 复制失败:', err);
+        } catch {
+            if (signal?.aborted) return false;
+            // The fallback below reports the result without logging clipboard data.
         }
     }
 
@@ -32,8 +34,7 @@ export async function copyToClipboard(text: string): Promise<boolean> {
         textArea.select();
 
         return document.execCommand('copy');
-    } catch (err) {
-        console.error('execCommand 复制失败:', err);
+    } catch {
         return false;
     } finally {
         textArea.remove();

@@ -894,6 +894,68 @@
     padding-top: 14px;
     border-top: 1px solid var(--line);
 }
+.ag-credential-copy {
+    position: relative;
+    display: inline-flex;
+    margin-inline-start: auto;
+    flex: none;
+}
+.ag-shell .ag-credential-copy > button {
+    font-size: 12px;
+    font-weight: 600;
+    border-color: color-mix(in srgb, var(--ag-brand) 36%, var(--line));
+    color: var(--ag-brand);
+}
+.ag-shell .ag-credential-copy > button:first-child {
+    border-radius: 8px 0 0 8px;
+    min-width: 94px;
+}
+.ag-shell .ag-credential-copy > button.ag-green {
+    opacity: 1;
+    color: var(--good);
+}
+.ag-shell .ag-credential-copy > button[aria-expanded] {
+    padding-inline: 6px;
+    border-inline-start: 0;
+    border-radius: 0 8px 8px 0;
+}
+.ag-shell .ag-credential-copy > button:is(:hover:not(:disabled), [aria-expanded='true']) {
+    background: var(--sel);
+}
+.ag-copy-formats {
+    position: absolute;
+    z-index: 2;
+    bottom: calc(100% + 6px);
+    inset-inline-end: 0;
+    width: max-content;
+    padding: 5px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--paper);
+    box-shadow: 0 5px 22px #16204924;
+}
+.ag-shell .ag-copy-formats button {
+    display: flex;
+    justify-content: start;
+    text-align: start;
+    width: 100%;
+    border: 0;
+    font-size: 12px;
+    padding: 8px 9px;
+    gap: 9px;
+}
+.ag-copy-formats small {
+    display: block;
+    color: var(--mut);
+    font-size: 11px;
+    font-weight: 400;
+}
+.ag-copy-feedback {
+    order: 1;
+    flex-basis: 100%;
+    text-align: end;
+    font-size: 12px;
+}
 .ag-shell .ag-transfer-list {
     max-height: min(38vh, 300px);
     overflow: auto;

@@ -202,8 +202,8 @@ export interface ExportAccountsResponse {
     accounts: ExportAccountItem[];
 }
 
-export async function exportAccounts(accountIds: string[]): Promise<ExportAccountsResponse> {
-    return await invoke('export_accounts', { accountIds });
+export async function exportAccounts(accountIds: string[], signal?: AbortSignal): Promise<ExportAccountsResponse> {
+    return await invoke('export_accounts', { accountIds }, signal);
 }
 
 // 自定义标签相关

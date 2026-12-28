@@ -14,6 +14,7 @@ import {
 } from '../../types/account';
 import { showToast } from '../common/ToastContainer';
 import { Dialog } from '../layout/Workbench';
+import CopyCredentials from './CopyCredentials';
 
 const filters = [{ name: 'JSON', extensions: ['json'] }];
 
@@ -59,9 +60,14 @@ export function ExportAccounts({
     const { t } = useTranslation();
     const [preview, setPreview] = useState<Account[]>([]);
     const [busy, setBusy] = useState(false);
+    const [copying, setCopying] = useState(false);
     const title = batch ? t('grid.exportSelected', { count: accounts.length }) : t('wb.export');
+    function close() {
+        setPreview([]);
+        setCopying(false);
+    }
     async function confirm() {
-        if (busy || !preview.length) return;
+        if (busy || copying || !preview.length) return;
         setBusy(true);
         try {
             const path = await saveExport(preview.map((a) => a.id));
@@ -86,8 +92,12 @@ export function ExportAccounts({
                 {batch ? title : <span className="ag-compactlabel">{t('common.export')}</span>}
             </button>
             {!!preview.length && (
-                <Dialog title={t('wb.export')} close={() => setPreview([])} busy={busy}>
-                    <p>{t('wb.total', { count: preview.length })}</p>
+                <Dialog
+                    title={batch ? t('grid.exportSelected', { count: preview.length }) : t('wb.export')}
+                    close={close}
+                    busy={busy}
+                >
+                    {!batch && <p>{t('wb.total', { count: preview.length })}</p>}
                     <div className="ag-block ag-transfer-list">
                         {preview.map((a) => (
                             <div className="ag-line" key={a.id}>
@@ -96,12 +106,15 @@ export function ExportAccounts({
                             </div>
                         ))}
                     </div>
-                    <p className="ag-notice">{t('grid.exportWarning')}</p>
-                    <div className="ag-modalactions">
-                        <button disabled={busy} onClick={() => setPreview([])}>
+                    <p className="ag-notice">{t(batch ? 'credentials.warning' : 'grid.exportWarning')}</p>
+                    <div className="ag-modalactions ag-wrap">
+                        <button disabled={busy} onClick={close}>
                             {t('common.cancel')}
                         </button>
-                        <button className="ag-main" disabled={busy} onClick={confirm}>
+                        {batch && (
+                            <CopyCredentials accounts={preview} batch disabled={busy} onCopying={setCopying} />
+                        )}
+                        <button className="ag-main" disabled={busy || copying} onClick={confirm}>
                             {t('common.export')}
                         </button>
                     </div>

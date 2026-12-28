@@ -87,13 +87,24 @@ const COMMAND_MAPPING: Record<string, { url: string; method: 'GET' | 'POST' | 'D
   'get_proxy_pool_config': { url: '/api/proxy/pool/config', method: 'GET' },
 };
 
-export async function request<T>(cmd: string, args?: any): Promise<T> {
+export async function request<T>(cmd: string, args?: any, signal?: AbortSignal): Promise<T> {
+  const exportingCredentials = cmd === 'export_accounts';
   // 1. Tauri 环境：直接使用 invoke ...
   if (isTauri) {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
-      return await invoke<T>(cmd, args);
+      signal?.throwIfAborted();
+      const reply = invoke<T>(cmd, args);
+      if (!signal) return await reply;
+      // IPC cannot be interrupted. Stop waiting and discard a late reply on cancellation.
+      return await new Promise<T>((resolve, reject) => {
+        const cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+        void reply.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+      });
     } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      if (exportingCredentials) throw new Error('Account export failed');
       console.error(`Tauri Invoke Error [${cmd}]:`, error);
       throw error;
     }
@@ -134,6 +145,7 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
 
   const options: RequestInit = {
     method: mapping.method,
+    signal,
     headers: {
       'Content-Type': 'application/json',
       ...(apiKey ? {
@@ -189,10 +201,13 @@ export async function request<T>(cmd: string, args?: any): Promise<T> {
     try {
       return JSON.parse(text) as T;
     } catch (e) {
+      if (exportingCredentials) throw e;
       console.warn(`Failed to parse JSON response for [${cmd}]:`, text);
       return text as unknown as T; // Fallback for plain text responses
     }
   } catch (error) {
+    if (signal?.aborted) throw signal.reason;
+    if (exportingCredentials) throw new Error('Account export failed');
     console.error(`Web Fetch Error [${cmd}]:`, error);
     throw error;
   }

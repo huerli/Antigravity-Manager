@@ -22,6 +22,7 @@ import { showToast } from '../common/ToastContainer';
 import AddAccountDialog from './AddAccountDialog';
 import AccountTransfer from './AccountTransfer';
 import AccountDetailsDialog from './AccountDetailsDialog';
+import CopyCredentials from './CopyCredentials';
 import DeviceFingerprintDialog from './DeviceFingerprintDialog';
 import { dashboardView, rememberView } from './dashboardView';
 import { useSegmentMotion } from './useSegmentMotion';
@@ -280,6 +281,7 @@ export function useWorkspace() {
                                 {t('wb.device')}
                             </button>
                         )}
+                        <CopyCredentials accounts={[row.account]} />
                     </div>
                 </AccountDetailsDialog>
                 {selection.action === 'device' && (

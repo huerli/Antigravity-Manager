@@ -173,6 +173,21 @@
         "confirmDelete": "确认删除",
         "restartHint": "切换 {{client}} 账号可能会重启客户端，请先保存工作。"
     },
+    "credentials": {
+        "copy": "复制 {{format}}",
+        "formats": "选择复制格式",
+        "token": "仅 Refresh Token",
+        "lines": "每个账号一行",
+        "json": "复制凭据 JSON",
+        "fields": "邮箱和 Refresh Token",
+        "reading": "获取中…",
+        "copied": "已复制 {{format}}",
+        "count": "已复制 {{count}} 个账号的 {{format}}。",
+        "missing": "账号信息不完整或缺少 RT，未复制。请检查所选账号。",
+        "readFailed": "无法获取账号凭据，请重试。",
+        "writeFailed": "剪贴板写入失败，请重试或改用导出。",
+        "warning": "复制或导出的内容含登录凭据，请妥善保管。"
+    },
     "warmup": {
         "title": "手动预热",
         "checking": "正在检查",

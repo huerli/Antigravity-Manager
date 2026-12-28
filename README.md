@@ -2,7 +2,9 @@
 
 ## Quick start
 
-The desktop sidebar has five entries. **Dashboard** now includes account management. The other entries are **AGY Tasks**, **Traffic logs**, **Token Stats** and **Settings**. Choose Classic, IDE, CLI or Plugin on the dashboard, then click an available account card to switch immediately. Save your work first as Classic and IDE may restart. Use **Details** to view quotas without switching. Select **Bulk actions** to select multiple accounts for export or removal.
+The desktop sidebar has five entries. **Dashboard** now includes account management. The other entries are **AGY Tasks**, **Traffic logs**, **Token Stats** and **Settings**. Choose Classic, IDE, CLI or Plugin on the dashboard, then click an available account card to switch immediately. Save your work first as Classic and IDE may restart. **Details** and **Resolve** open without switching accounts. Use **Bulk actions** to select accounts for copying, export or removal.
+
+To copy one refresh token, open **Details** or **Resolve** and click **Copy RT**. For multiple accounts, select them under **Bulk actions**, then choose **Export selected → Copy JSON**. The arrow beside either copy button lets you choose between one token per line in preview order and a JSON array of email addresses and refresh tokens. Paste credentials only into trusted destinations.
 
 Each card shows the remaining 5-hour and weekly quotas for Gemini and Claude. A dash means the quota is unknown. Sort by the next Gemini reset (earliest first) or the remaining 5-hour or weekly quota (highest first). Reverse the order by clicking the same option again or using the arrow next to the compact menu. Missing values stay at the end. The tray restores the main window. In lightweight mode, closing it releases the WebView.
 
